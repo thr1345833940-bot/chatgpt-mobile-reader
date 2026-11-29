@@ -1,3 +1,4 @@
+import { isLocale, type LanguagePreference } from '../i18n/index.ts';
 import { record } from '../chatgpt/index.ts';
 
 const PREFIX = 'chatgpt-mobile-reader:v1:';
@@ -9,6 +10,7 @@ export interface Settings {
   follow: 'off' | 'answer' | 'paragraph';
   rate: number;
   debug: boolean;
+  language: LanguagePreference;
 }
 
 export interface Checkpoint {
@@ -30,7 +32,7 @@ export interface InboxItem {
   note: string;
 }
 
-const defaults: Settings = { continuous: false, follow: 'answer', rate: 1, debug: false };
+const defaults: Settings = { continuous: false, follow: 'answer', rate: 1, debug: false, language: 'auto' };
 
 function nonnegative(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -87,6 +89,7 @@ export class StorageAdapter {
       follow: value?.follow === 'off' || value?.follow === 'paragraph' ? value.follow : defaults.follow,
       rate: RATES.includes(rate) ? rate : defaults.rate,
       debug: value?.debug === true,
+      language: isLocale(value?.language) ? value.language : defaults.language,
     };
   }
 

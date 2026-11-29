@@ -1,3 +1,4 @@
+import type { Translate } from '../i18n/index.ts';
 import type { InboxItem, Quote, StorageAdapter } from './storage.ts';
 
 const MAX_QUOTE = 6000;
@@ -59,11 +60,11 @@ export function timeLabel(seconds: number): string {
   return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${rest}` : `${minutes}:${rest}`;
 }
 
-export function combineQuestions(items: InboxItem[]): string {
+export function combineQuestions(items: InboxItem[], t: Translate): string {
   return items.map((item, index) => [
-    `${index + 1}. ${item.title}${item.seconds !== undefined ? `（${timeLabel(item.seconds)}）` : ''}`,
+    `${index + 1}. ${item.seconds === undefined ? item.title : t('episodeExport', { title: item.title, time: timeLabel(item.seconds) })}`,
     item.quote ? item.quote.exact.split('\n').map(line => `> ${line}`).join('\n')
-      : item.approximation ? `（估算段落）${item.approximation}` : '',
+      : item.approximation ? t('approxExport', { text: item.approximation }) : '',
     item.note.trim(),
   ].filter(Boolean).join('\n')).join('\n\n');
 }

@@ -450,3 +450,40 @@ test('continuous playback preserves a virtual next track while the reader browse
   await active(page, 'alpha-a2');
   expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1', 'alpha-a2']);
 });
+
+test.describe('localized interface', () => {
+  test.use({ locale: 'ja-JP' });
+
+  test('follows the browser and switches live while retaining playback and notes', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 670 });
+    await open(page, 'turns=4&seconds=60');
+    const host = page.locator('chatgpt-mobile-reader');
+    await expect(host).toHaveAttribute('lang', 'ja');
+    await page.getByRole('button', { name: '目次', exact: true }).click();
+    await page.getByRole('button', { name: '第 1 件を読み上げ' }).click();
+    await expect(page.locator('.main-play')).toHaveAttribute('aria-label', '一時停止');
+    await expand(page);
+    await page.getByLabel('表示言語').selectOption('en');
+    await expect(host).toHaveAttribute('lang', 'en');
+    await expect(page.locator('.main-play')).toHaveAttribute('aria-label', 'Pause');
+    await page.getByRole('slider', { name: 'Playback position' }).fill('9');
+    await page.getByRole('button', { name: 'Mark', exact: true }).click();
+    await page.getByRole('button', { name: 'Inbox 1', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Reading inbox' })).toBeVisible();
+    await page.locator('.inbox-card textarea').fill('Keep this original note');
+    await page.getByRole('button', { name: 'Close', exact: true }).click();
+    await page.getByLabel('Interface language').selectOption('zh-TW');
+    await expect(host).toHaveAttribute('lang', 'zh-TW');
+    await expect(page.locator('.main-play')).toHaveAttribute('aria-label', '暫停');
+    expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1']);
+    await page.reload();
+    await expect(host).toHaveAttribute('lang', 'zh-TW');
+    await page.getByRole('button', { name: '暫存 1', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '閱讀暫存' })).toBeVisible();
+    await expect(page.locator('.inbox-card textarea')).toHaveValue('Keep this original note');
+    await page.getByRole('button', { name: '關閉', exact: true }).click();
+    await expand(page);
+    await page.getByLabel('介面語言').selectOption('auto');
+    await expect(host).toHaveAttribute('lang', 'ja');
+  });
+});

@@ -218,3 +218,8 @@ textarea {
   .expanded { max-height: max(68px, calc(var(--vh) - var(--dock) - 69px)); }
   .sheet-head { padding-top: 2px; }
 }
+
+.options select { max-inline-size: 100%; }
+.selection { flex-wrap: wrap; }
+.selection button { max-inline-size: 100%; }
+.language-option { max-inline-size: 100%; flex-wrap: wrap; }

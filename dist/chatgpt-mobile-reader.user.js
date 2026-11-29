@@ -1,8 +1,13 @@
 // ==UserScript==
 // @name         ChatGPT Mobile Reader
 // @namespace    chatgpt-mobile-reader
-// @version      0.1.0
-// @description  ChatGPT 原生朗读、连续播放、对话目录和阅读暂存
+// @version      0.2.0
+// @description  A mobile-first reader for ChatGPT with native audio, continuous playback, conversation navigation, and a reading inbox.
+// @description:zh-CN ChatGPT 原生朗读、连续播放、对话目录和阅读暂存
+// @description:zh-TW ChatGPT 原生朗讀、連續播放、對話目錄和閱讀暫存
+// @description:ja ChatGPT の読み上げに連続再生、会話の目次、読書メモを追加
+// @homepageURL  https://github.com/thr1345833940-bot/chatgpt-mobile-reader
+// @supportURL   https://github.com/thr1345833940-bot/chatgpt-mobile-reader/issues
 // @match        https://chatgpt.com/*
 // @run-at       document-start
 // @sandbox      raw
@@ -123,7 +128,7 @@ SOFTWARE.
         latestUser = {
           id: item.user.id,
           userId: item.user.id,
-          title: item.user.text || "附件或空白提问",
+          title: item.user.text,
           number: rows.length + 1,
           group,
           order: item.order,
@@ -143,7 +148,7 @@ SOFTWARE.
           id: item.answer.id,
           answer: item.answer,
           userId: latestUser?.userId,
-          title: latestUser?.title || item.answer.text || "回答",
+          title: latestUser?.title ?? item.answer.text,
           number: rows.length + 1,
           group,
           order: item.order,
@@ -1990,10 +1995,10 @@ ${text2}` : text2;
     const rest = String(whole % 60).padStart(2, "0");
     return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${rest}` : `${minutes}:${rest}`;
   }
-  function combineQuestions(items) {
+  function combineQuestions(items, t) {
     return items.map((item, index) => [
-      `${index + 1}. ${item.title}${item.seconds !== void 0 ? `（${timeLabel(item.seconds)}）` : ""}`,
-      item.quote ? item.quote.exact.split("\n").map((line) => `> ${line}`).join("\n") : item.approximation ? `（估算段落）${item.approximation}` : "",
+      `${index + 1}. ${item.seconds === void 0 ? item.title : t("episodeExport", { title: item.title, time: timeLabel(item.seconds) })}`,
+      item.quote ? item.quote.exact.split("\n").map((line) => `> ${line}`).join("\n") : item.approximation ? t("approxExport", { text: item.approximation }) : "",
       item.note.trim()
     ].filter(Boolean).join("\n")).join("\n\n");
   }
@@ -2059,10 +2064,483 @@ ${text2}` : text2;
     }
   };
 
+  // src/i18n/en.ts
+  var english = {
+    language: "Interface language",
+    autoLanguage: "Browser language",
+    reader: "Reader",
+    expand: "Expand player",
+    seek: "Playback position",
+    play: "Play",
+    pause: "Pause",
+    resume: "Resume",
+    toc: "Contents",
+    tocTitle: "Conversation contents",
+    inbox: "Inbox",
+    inboxCount: "Inbox {count}",
+    inboxTitle: "Reading inbox",
+    previous: "Prev",
+    next: "Next",
+    backTen: "−10s",
+    forwardTen: "+10s",
+    rate: "Playback speed",
+    follow: "Follow read-aloud",
+    followAnswer: "Follow response",
+    followParagraph: "Follow paragraph (approx.)",
+    followOff: "Follow off",
+    single: "Single response",
+    continuous: "Continuous",
+    debug: "Debug",
+    returnAudio: "Back to audio",
+    resumeFollow: "Back to audio · Resume follow",
+    mark: "Mark",
+    download: "Download audio",
+    retry: "Retry",
+    tapResume: "Tap to resume",
+    findNext: "Find & resume",
+    retryPosition: "Retry from position",
+    close: "Close",
+    loadOlder: "Load older",
+    stopLoading: "Stop loading",
+    playNear: "Read from near here",
+    saveSelection: "Save selected text",
+    branchCount: "Current branch · {count} turns",
+    partialCount: "Indexed {count} · Older messages may remain",
+    noTurns: "There are no turns to index yet.",
+    readAloud: "Read aloud",
+    readTurn: "Read turn {number} aloud",
+    playPosition: "Audio position",
+    browsing: "In view",
+    generatingBadge: "Generating",
+    inboxEmpty: "Save selected text or mark an audio position to revisit later.",
+    storageUnavailable: "Local storage is unavailable. New items may be lost when this page closes.",
+    selectItem: "Select {title}",
+    audioTime: "Audio {time}",
+    approxParagraph: "Approx. paragraph · {text}",
+    notePlaceholder: "Add a note or question",
+    noteLabel: "Note for {title}",
+    jumpSource: "Go to source",
+    playMark: "Play from mark",
+    delete: "Delete",
+    selectAll: "Select all",
+    deselectAll: "Deselect all",
+    copyQuestions: "Copy questions",
+    fillDraft: "Add to draft",
+    deleteSelected: "Delete selected",
+    confirmClear: "Confirm clear",
+    clearAll: "Clear all",
+    cancel: "Cancel",
+    manualCopyLabel: "Question list for manual copying",
+    manualCopy: "Touch and hold to select and copy.",
+    attachmentPrompt: "Attachment or empty prompt",
+    answer: "Response",
+    historyAnswer: "Earlier response",
+    episodeExport: "{title} ({time})",
+    approxExport: "(Approximate paragraph) {text}",
+    downloadName: "ChatGPT-response-{number}",
+    readAloudName: "ChatGPT read-aloud",
+    noDownload: "The full audio isn't available yet.",
+    draftFilled: "Added to the draft.",
+    draftMissing: "The draft field is unavailable. Use Copy questions.",
+    blocked: "Tap once to let the browser resume playback.",
+    loading: "Loading ChatGPT audio…",
+    buffering: "Buffering…",
+    ended: "This response finished playing.",
+    resumePrevious: "Resume from {time}",
+    historyUpdated: "Updated the indexed conversation history.",
+    locateSource: "Scrolling to find the source…",
+    sourceMissing: "Source unavailable. Load older messages or switch back to the original branch.",
+    quoteChanged: "Opened the original response. The selected text may have changed.",
+    savedSelection: "Selection saved.",
+    savedPartial: "Saved the first 6,000 characters of the selection.",
+    marked: "Marked {time}.",
+    noteVolatile: "The note can only be kept on this page for now.",
+    removed: "Removed {count} from the inbox.",
+    copied: "Questions copied.",
+    faultStartup: "Read-aloud didn't start. Retry from the saved position.",
+    faultInterrupted: "Playback stopped unexpectedly. The position was saved.",
+    faultNetwork: "The network or buffer timed out. The position was saved.",
+    faultDecoder: "The audio couldn't be decoded. The position was saved.",
+    faultSource: "The source audio was unloaded. Tap to retry.",
+    faultTruncated: "The audio may have ended early. The position was saved.",
+    faultPosition: "Couldn't seek to the saved audio position.",
+    noticeLocating: "Finding the response and its read-aloud control…",
+    noticeMissing: "The response or its read-aloud control is unavailable.",
+    noticeNextLocate: "The next response is offscreen. Tap to find it and continue.",
+    noticeNextGap: "The next response isn't indexed. Load history or scroll and check again.",
+    noticeGenerating: "Waiting for the response to be ready for read-aloud.",
+    noticeComplete: "Reached the end of the current branch.",
+    noticeChanged: "The conversation branch changed. Choose a response again."
+  };
+
+  // src/i18n/ja.ts
+  var japanese = {
+    language: "表示言語",
+    autoLanguage: "ブラウザーに合わせる",
+    reader: "リーダー",
+    expand: "プレーヤーを開く",
+    seek: "再生位置",
+    play: "再生",
+    pause: "一時停止",
+    resume: "再開",
+    toc: "目次",
+    tocTitle: "会話の目次",
+    inbox: "メモ",
+    inboxCount: "メモ {count}",
+    inboxTitle: "読書メモ",
+    previous: "前の回答",
+    next: "次の回答",
+    backTen: "−10 秒",
+    forwardTen: "+10 秒",
+    rate: "再生速度",
+    follow: "読み上げに追従",
+    followAnswer: "回答に追従",
+    followParagraph: "段落に追従（目安）",
+    followOff: "追従しない",
+    single: "単独再生",
+    continuous: "連続再生",
+    debug: "デバッグ",
+    returnAudio: "再生位置へ",
+    resumeFollow: "再生位置へ戻り追従を再開",
+    mark: "マーク",
+    download: "音声を保存",
+    retry: "再試行",
+    tapResume: "タップして再開",
+    findNext: "探して再開",
+    retryPosition: "同じ位置から再試行",
+    close: "閉じる",
+    loadOlder: "過去の回答を読み込む",
+    stopLoading: "読み込みを止める",
+    playNear: "この付近から読み上げ",
+    saveSelection: "選択した文章を保存",
+    branchCount: "現在の分岐 · {count} 件",
+    partialCount: "{count} 件を表示 · 過去のメッセージがある場合があります",
+    noTurns: "表示できる会話はまだありません。",
+    readAloud: "読み上げ",
+    readTurn: "第 {number} 件を読み上げ",
+    playPosition: "再生位置",
+    browsing: "閲覧中",
+    generatingBadge: "生成中",
+    inboxEmpty: "回答の文章を選択するか、音声の再生位置をマークして保存できます。",
+    storageUnavailable: "ローカルストレージを利用できません。ページを閉じると新しいメモが失われる場合があります。",
+    selectItem: "{title}を選択",
+    audioTime: "音声 {time}",
+    approxParagraph: "推定段落 · {text}",
+    notePlaceholder: "メモや質問を追加",
+    noteLabel: "{title}のメモ",
+    jumpSource: "元の文章へ",
+    playMark: "マークから再生",
+    delete: "削除",
+    selectAll: "すべて選択",
+    deselectAll: "選択を解除",
+    copyQuestions: "質問をコピー",
+    fillDraft: "入力欄に追加",
+    deleteSelected: "選択した項目を削除",
+    confirmClear: "消去を確定",
+    clearAll: "すべて消去",
+    cancel: "キャンセル",
+    manualCopyLabel: "手動コピー用の質問一覧",
+    manualCopy: "長押しして文章を選択し、コピーしてください。",
+    attachmentPrompt: "添付ファイルまたは空の質問",
+    answer: "回答",
+    historyAnswer: "過去の回答",
+    episodeExport: "{title}（{time}）",
+    approxExport: "（推定段落）{text}",
+    downloadName: "ChatGPT-回答-{number}",
+    readAloudName: "ChatGPT 読み上げ",
+    noDownload: "音声全体をまだ保存できません。",
+    draftFilled: "入力欄に追加しました。",
+    draftMissing: "入力欄が見つかりません。「質問をコピー」を使ってください。",
+    blocked: "タップすると再生を再開できます。",
+    loading: "ChatGPT の音声を読み込み中…",
+    buffering: "バッファリング中…",
+    ended: "この回答の再生が終了しました。",
+    resumePrevious: "前回の続き · {time}",
+    historyUpdated: "目次に表示する会話履歴を更新しました。",
+    locateSource: "スクロールして元の文章を検索中…",
+    sourceMissing: "元の文章が見つかりません。過去のメッセージを読み込むか、元の分岐に戻ってください。",
+    quoteChanged: "元の回答を表示しました。選択した文章は変更された可能性があります。",
+    savedSelection: "選択した文章を保存しました。",
+    savedPartial: "選択範囲の先頭 6,000 文字を保存しました。",
+    marked: "{time} をマークしました。",
+    noteVolatile: "メモは一時的にこのページにのみ保存されます。",
+    removed: "メモを {count} 件削除しました。",
+    copied: "質問一覧をコピーしました。",
+    faultStartup: "読み上げが始まりませんでした。保存した位置から再試行してください。",
+    faultInterrupted: "読み上げが中断されました。再生位置を保存しました。",
+    faultNetwork: "通信またはバッファリングがタイムアウトしました。再生位置を保存しました。",
+    faultDecoder: "音声をデコードできませんでした。再生位置を保存しました。",
+    faultSource: "元の音声が解除されました。タップして再試行してください。",
+    faultTruncated: "音声が途中で終了した可能性があります。再生位置を保存しました。",
+    faultPosition: "保存した音声位置へ移動できませんでした。",
+    noticeLocating: "元の回答と読み上げボタンを検索中…",
+    noticeMissing: "回答または読み上げボタンが見つかりません。",
+    noticeNextLocate: "次の回答はまだ表示されていません。タップして探し、再生を続けてください。",
+    noticeNextGap: "次の回答が目次にありません。履歴を読み込むかスクロールしてから再確認してください。",
+    noticeGenerating: "回答の生成と読み上げの準備を待っています。",
+    noticeComplete: "現在の分岐の最後まで再生しました。",
+    noticeChanged: "会話の分岐が切り替わりました。回答を選び直してください。"
+  };
+
+  // src/i18n/zh-CN.ts
+  var simplified = {
+    language: "界面语言",
+    autoLanguage: "跟随浏览器",
+    reader: "阅读器",
+    expand: "展开播放器",
+    seek: "播放进度",
+    play: "播放",
+    pause: "暂停",
+    resume: "继续",
+    toc: "目录",
+    tocTitle: "对话目录",
+    inbox: "暂存",
+    inboxCount: "暂存 {count}",
+    inboxTitle: "阅读暂存",
+    previous: "上一条",
+    next: "下一条",
+    backTen: "−10 秒",
+    forwardTen: "+10 秒",
+    rate: "播放倍速",
+    follow: "朗读跟随",
+    followAnswer: "跟随回答",
+    followParagraph: "跟随段落（估算）",
+    followOff: "关闭跟随",
+    single: "单条朗读",
+    continuous: "连续朗读",
+    debug: "调试",
+    returnAudio: "回到朗读",
+    resumeFollow: "回到朗读 · 恢复跟随",
+    mark: "标记",
+    download: "下载音频",
+    retry: "重试",
+    tapResume: "点按继续",
+    findNext: "查找并继续",
+    retryPosition: "原位置重试",
+    close: "关闭",
+    loadOlder: "加载更早",
+    stopLoading: "停止加载",
+    playNear: "从此处附近朗读",
+    saveSelection: "暂存选中文字",
+    branchCount: "当前分支 · {count} 条问答",
+    partialCount: "已索引 {count} 条 · 可能还有历史消息",
+    noTurns: "页面还没有可索引的问答。",
+    readAloud: "朗读",
+    readTurn: "朗读第 {number} 条",
+    playPosition: "朗读位置",
+    browsing: "浏览中",
+    generatingBadge: "生成中",
+    inboxEmpty: "选中回答文字或标记音频时间，暂存后可集中处理。",
+    storageUnavailable: "本地存储不可用，新增记录可能随页面关闭而丢失。",
+    selectItem: "选择 {title}",
+    audioTime: "音频 {time}",
+    approxParagraph: "估算段落 · {text}",
+    notePlaceholder: "添加批注或问题",
+    noteLabel: "批注 {title}",
+    jumpSource: "返回原文",
+    playMark: "从标记播放",
+    delete: "删除",
+    selectAll: "全选",
+    deselectAll: "取消全选",
+    copyQuestions: "复制问题",
+    fillDraft: "填入输入框",
+    deleteSelected: "删除所选",
+    confirmClear: "确认清空",
+    clearAll: "清空",
+    cancel: "取消",
+    manualCopyLabel: "手动复制的问题列表",
+    manualCopy: "长按选中文本并复制。",
+    attachmentPrompt: "附件或空白提问",
+    answer: "回答",
+    historyAnswer: "历史回答",
+    episodeExport: "{title}（{time}）",
+    approxExport: "（估算段落）{text}",
+    downloadName: "ChatGPT-回答-{number}",
+    readAloudName: "ChatGPT-朗读",
+    noDownload: "音频还未完整留存。",
+    draftFilled: "已填入草稿。",
+    draftMissing: "当前页面没有可写入的输入框，请使用复制问题。",
+    blocked: "浏览器需要一次点按才能继续播放。",
+    loading: "正在载入原生音频…",
+    buffering: "正在缓冲…",
+    ended: "本条朗读结束。",
+    resumePrevious: "继续上次播放 · {time}",
+    historyUpdated: "已更新目录中的可见历史。",
+    locateSource: "正在滚动查找原文…",
+    sourceMissing: "暂时找不到原文。请加载更早消息或切换回原来的分支。",
+    quoteChanged: "已回到原回答，选区文字可能已修改。",
+    savedSelection: "已暂存选中文字。",
+    savedPartial: "已暂存选区前 6000 个字符。",
+    marked: "已标记 {time}。",
+    noteVolatile: "批注暂时只能保存在当前页面。",
+    removed: "已删除 {count} 条暂存。",
+    copied: "已复制问题列表。",
+    faultStartup: "站点尚未启动朗读，请原位置重试。",
+    faultInterrupted: "朗读意外停止，已保留播放位置。",
+    faultNetwork: "网络或缓冲超时，已保留播放位置。",
+    faultDecoder: "音频解码失败，已保留播放位置。",
+    faultSource: "原音频已卸载，点按可重试。",
+    faultTruncated: "音频可能提前结束，已保留位置。",
+    faultPosition: "该音频未能定位到保存位置。",
+    noticeLocating: "正在定位原文和原生朗读按钮…",
+    noticeMissing: "回答或原生朗读入口暂时无法定位。",
+    noticeNextLocate: "下一条尚未挂载，点按定位并继续。",
+    noticeNextGap: "当前索引缺少相邻回答，请加载历史或滚动后重查。",
+    noticeGenerating: "正在等待回答生成或准备好朗读。",
+    noticeComplete: "已播到当前分支末尾。",
+    noticeChanged: "当前对话分支已变化，请重新选择回答。"
+  };
+
+  // src/i18n/zh-TW.ts
+  var traditional = {
+    language: "介面語言",
+    autoLanguage: "跟隨瀏覽器",
+    reader: "閱讀器",
+    expand: "展開播放器",
+    seek: "播放進度",
+    play: "播放",
+    pause: "暫停",
+    resume: "繼續",
+    toc: "目錄",
+    tocTitle: "對話目錄",
+    inbox: "暫存",
+    inboxCount: "暫存 {count}",
+    inboxTitle: "閱讀暫存",
+    previous: "上一則",
+    next: "下一則",
+    backTen: "−10 秒",
+    forwardTen: "+10 秒",
+    rate: "播放速度",
+    follow: "朗讀跟隨",
+    followAnswer: "跟隨回答",
+    followParagraph: "跟隨段落（估算）",
+    followOff: "關閉跟隨",
+    single: "單則朗讀",
+    continuous: "連續朗讀",
+    debug: "偵錯",
+    returnAudio: "回到朗讀",
+    resumeFollow: "回到朗讀 · 恢復跟隨",
+    mark: "標記",
+    download: "下載音訊",
+    retry: "重試",
+    tapResume: "點按繼續",
+    findNext: "尋找並繼續",
+    retryPosition: "從原位置重試",
+    close: "關閉",
+    loadOlder: "載入更早",
+    stopLoading: "停止載入",
+    playNear: "從此處附近朗讀",
+    saveSelection: "暫存選取文字",
+    branchCount: "目前分支 · {count} 則問答",
+    partialCount: "已索引 {count} 則 · 可能還有歷史訊息",
+    noTurns: "頁面還沒有可索引的問答。",
+    readAloud: "朗讀",
+    readTurn: "朗讀第 {number} 則",
+    playPosition: "朗讀位置",
+    browsing: "瀏覽中",
+    generatingBadge: "產生中",
+    inboxEmpty: "選取回答文字或標記音訊時間，暫存後可集中處理。",
+    storageUnavailable: "本機儲存空間無法使用，關閉頁面後可能失去新記錄。",
+    selectItem: "選取 {title}",
+    audioTime: "音訊 {time}",
+    approxParagraph: "估算段落 · {text}",
+    notePlaceholder: "新增筆記或問題",
+    noteLabel: "筆記 {title}",
+    jumpSource: "返回原文",
+    playMark: "從標記播放",
+    delete: "刪除",
+    selectAll: "全選",
+    deselectAll: "取消全選",
+    copyQuestions: "複製問題",
+    fillDraft: "填入輸入欄",
+    deleteSelected: "刪除所選項目",
+    confirmClear: "確認清空",
+    clearAll: "清空",
+    cancel: "取消",
+    manualCopyLabel: "供手動複製的問題清單",
+    manualCopy: "長按選取文字並複製。",
+    attachmentPrompt: "附件或空白提問",
+    answer: "回答",
+    historyAnswer: "歷史回答",
+    episodeExport: "{title}（{time}）",
+    approxExport: "（估算段落）{text}",
+    downloadName: "ChatGPT-回答-{number}",
+    readAloudName: "ChatGPT-朗讀",
+    noDownload: "音訊尚未完整保存。",
+    draftFilled: "已填入草稿。",
+    draftMissing: "目前頁面沒有可編輯的輸入欄，請複製問題。",
+    blocked: "瀏覽器需要點按一下才能繼續播放。",
+    loading: "正在載入原生音訊…",
+    buffering: "正在緩衝…",
+    ended: "這則朗讀已結束。",
+    resumePrevious: "從上次位置繼續 · {time}",
+    historyUpdated: "已更新目錄中的可見歷史。",
+    locateSource: "正在捲動尋找原文…",
+    sourceMissing: "暫時找不到原文。請載入更早的訊息或切回原本的分支。",
+    quoteChanged: "已回到原回答，選取的文字可能已變更。",
+    savedSelection: "已暫存選取的文字。",
+    savedPartial: "已暫存選取範圍的前 6000 個字元。",
+    marked: "已標記 {time}。",
+    noteVolatile: "筆記暫時只能保留在目前頁面。",
+    removed: "已刪除 {count} 則暫存。",
+    copied: "已複製問題清單。",
+    faultStartup: "網站尚未啟動朗讀，請從原位置重試。",
+    faultInterrupted: "朗讀意外停止，已保留播放位置。",
+    faultNetwork: "網路或緩衝逾時，已保留播放位置。",
+    faultDecoder: "音訊解碼失敗，已保留播放位置。",
+    faultSource: "原音訊已卸載，點按即可重試。",
+    faultTruncated: "音訊可能提前結束，已保留位置。",
+    faultPosition: "無法將此音訊定位至已儲存的位置。",
+    noticeLocating: "正在尋找原文和原生朗讀按鈕…",
+    noticeMissing: "暫時找不到回答或原生朗讀按鈕。",
+    noticeNextLocate: "下一則尚未載入，點按即可尋找並繼續。",
+    noticeNextGap: "目前索引缺少相鄰的回答，請載入歷史訊息或捲動後再查。",
+    noticeGenerating: "正在等待回答產生或準備好朗讀。",
+    noticeComplete: "已播放到目前分支的結尾。",
+    noticeChanged: "目前對話分支已變更，請重新選擇回答。"
+  };
+
+  // src/i18n/index.ts
+  var catalogs = { "zh-CN": simplified, "zh-TW": traditional, en: english, ja: japanese };
+  var languageNames = {
+    "zh-CN": "简体中文",
+    "zh-TW": "繁體中文",
+    en: "English",
+    ja: "日本語"
+  };
+  function isLocale(value) {
+    return typeof value === "string" && Object.hasOwn(catalogs, value);
+  }
+  function resolveLocale(preference, languages) {
+    if (preference !== "auto") return preference;
+    for (const tag of languages) {
+      const parts = tag.toLowerCase().split("-");
+      switch (parts[0]) {
+        case "en":
+          return "en";
+        case "ja":
+          return "ja";
+        case "zh": {
+          if (parts.includes("hans")) return "zh-CN";
+          if (parts.includes("hant") || ["tw", "hk", "mo"].some((region) => parts.includes(region))) return "zh-TW";
+          return "zh-CN";
+        }
+      }
+    }
+    return "en";
+  }
+  function translator(locale) {
+    const messages = catalogs[locale];
+    return (key, values) => {
+      const message = messages[key];
+      return values ? message.replace(/\{(\w+)\}/g, (placeholder, name) => String(values[name] ?? placeholder)) : message;
+    };
+  }
+
   // src/reading/storage.ts
   var PREFIX = "chatgpt-mobile-reader:v1:";
   var RATES = [0.5, 0.75, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3];
-  var defaults = { continuous: false, follow: "answer", rate: 1, debug: false };
+  var defaults = { continuous: false, follow: "answer", rate: 1, debug: false, language: "auto" };
   function nonnegative(value) {
     return typeof value === "number" && Number.isFinite(value) && value >= 0;
   }
@@ -2119,7 +2597,8 @@ ${text2}` : text2;
         continuous: value?.continuous === true,
         follow: value?.follow === "off" || value?.follow === "paragraph" ? value.follow : defaults.follow,
         rate: RATES.includes(rate) ? rate : defaults.rate,
-        debug: value?.debug === true
+        debug: value?.debug === true,
+        language: isLocale(value?.language) ? value.language : defaults.language
       };
     }
     saveSettings(settings) {
@@ -2160,7 +2639,7 @@ ${text2}` : text2;
   };
 
   // src/ui/reader.css
-  var reader_default = ":host {\n  --surface: #f8f9f6;\n  --control: #e9eeea;\n  --ink: #192622;\n  --muted: #4e625b;\n  --line: #d3dfd8;\n  --accent: #235b4a;\n  --accent-ink: #fff;\n  --danger: #9b3034;\n  --shadow: 0 10px 32px #132c2530;\n  --vw: 100vw;\n  --vh: 100dvh;\n  --vx: 0px;\n  --vb: 0px;\n  --dock: 0px;\n  color-scheme: light;\n  font: 14px/1.45 system-ui, -apple-system, sans-serif;\n  color: var(--ink);\n}\n:host([data-dark]) {\n  --surface: #202a26;\n  --control: #303e38;\n  --ink: #edf4ef;\n  --muted: #b5c5bd;\n  --line: #495b52;\n  --accent: #a1dfc6;\n  --accent-ink: #14372b;\n  --danger: #ffabb0;\n  --shadow: 0 10px 32px #0006;\n  color-scheme: dark;\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden] { display: none !important; }\nbutton, select, textarea, input { font: inherit; }\nbutton, select {\n  touch-action: manipulation;\n  border: 0;\n  border-radius: 11px;\n  background: var(--control);\n  color: var(--ink);\n  cursor: pointer;\n  min-inline-size: 44px;\n  min-block-size: 44px;\n  padding: 0 10px;\n}\nbutton:disabled { opacity: .45; cursor: default; }\nbutton:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible {\n  outline: 2px solid var(--accent);\n  outline-offset: 2px;\n}\nbutton.primary { background: var(--accent); color: var(--accent-ink); font-weight: 680; }\nbutton.plain { background: transparent; }\nbutton.danger { color: var(--danger); }\n.bar, .selection, .toast {\n  position: fixed;\n  left: calc(var(--vx) + var(--vw) / 2);\n  transform: translateX(-50%);\n  z-index: 48;\n  width: min(calc(var(--vw) - 16px), 34rem);\n  max-width: calc(var(--vw) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px);\n}\n.bar {\n  bottom: calc(max(var(--dock), env(safe-area-inset-bottom, 0px)) + 7px);\n  border: 1px solid var(--line);\n  border-radius: 17px;\n  box-shadow: var(--shadow);\n  background: var(--surface);\n  overflow: hidden;\n}\n.compact {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) 44px auto auto;\n  align-items: center;\n  gap: 4px;\n  padding: 5px;\n}\n.compact .title {\n  display: flex;\n  flex-direction: column;\n  justify-content: center;\n  text-align: start;\n  min-width: 0;\n}\n.title strong, .title small { display: block; max-width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }\n.title strong { font-size: 14px; }\nsmall, .scope, .meta, .status, .time, .empty { color: var(--muted); }\n.title small { font-size: 11px; }\n.compact .main-play { border-radius: 50%; padding: 0; font-size: 15px; }\n.compact .entry { padding: 0 7px; font-size: 12px; font-weight: 620; }\n.progress-mini { position: absolute; inset: auto 0 0; height: 3px; background: var(--line); }\n.progress-mini > span { display: block; height: 100%; background: var(--accent); width: 0; }\n.expanded {\n  border-bottom: 1px solid var(--line);\n  overflow-y: auto;\n  overscroll-behavior: contain;\n  padding: 8px 11px 10px;\n  max-height: min(19rem, calc(var(--vh) - var(--dock) - 79px));\n}\n.seek { display: block; width: 100%; height: 44px; padding: 0; margin: 0; accent-color: var(--accent); }\n.time { display: flex; justify-content: space-between; margin-top: -4px; font-size: 12px; font-variant-numeric: tabular-nums; }\n.transport { display: grid; grid-template-columns: repeat(5, minmax(44px, 1fr)); gap: 4px; margin: 8px 0; }\n.transport button { padding: 0 3px; font-size: 12px; }\n.options, .secondary, .batch, .inline-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n}\n.options button, .options select, .secondary button { font-size: 12px; }\n.options label { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }\n.secondary { margin-top: 5px; }\n.status { margin: 4px 0; font-size: 12px; overflow-wrap: anywhere; }\n.status:empty { display: none; }\n.setting-debug { margin-inline-start: auto; display: inline-flex; align-items: center; min-height: 44px; gap: 4px; color: var(--muted); font-size: 12px; }\n.setting-debug input { accent-color: var(--accent); }\n.selection, .toast {\n  width: max-content;\n  max-width: min(calc(var(--vw) - 18px), 34rem);\n  bottom: var(--above-bar, calc(var(--dock) + 66px));\n  box-shadow: var(--shadow);\n  background: var(--surface);\n  border: 1px solid var(--line);\n  border-radius: 13px;\n  padding: 4px;\n  display: flex;\n  gap: 4px;\n  align-items: center;\n}\n.selection { z-index: 49; }\n.toast { padding: 8px 13px; margin: 0; font-size: 13px; z-index: 50; }\n.sheet {\n  position: fixed;\n  inset: auto auto var(--vb) calc(var(--vx) + var(--vw) / 2);\n  transform: translateX(-50%);\n  padding: 0;\n  margin: 0;\n  width: min(var(--vw), 40rem);\n  max-width: 100%;\n  max-height: min(calc(var(--vh) - 9px), 38rem);\n  border: 1px solid var(--line);\n  border-radius: 20px 20px 0 0;\n  background: var(--surface);\n  color: var(--ink);\n  box-shadow: var(--shadow);\n  overflow: hidden;\n}\n.sheet::backdrop { background: #07161272; }\n.sheet-inner { display: flex; flex-direction: column; max-height: min(calc(var(--vh) - 12px), 38rem); min-height: min(19rem, 62dvh); padding-bottom: env(safe-area-inset-bottom, 0px); }\n.sheet-head {\n  padding: 7px 11px 3px 15px;\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  gap: 10px;\n  flex: none;\n}\nh2 { font-size: 18px; margin: 0; letter-spacing: .01em; }\n.sheet-body { display: flex; flex-direction: column; min-height: 0; flex: 1; }\n.scope { display: flex; justify-content: space-between; align-items: center; gap: 5px; padding: 0 10px 6px 15px; font-size: 12px; flex: none; }\n.scope button { font-size: 12px; }\n.sheet-scroll {\n  min-height: 0;\n  flex: 1;\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 0 9px 7px;\n  scrollbar-width: thin;\n}\n.row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) 49px;\n  gap: 5px;\n  border-top: 1px solid var(--line);\n  align-items: center;\n}\n.row > button { padding: 6px; }\n.row .jump { display: grid; grid-template-columns: 2ch minmax(0, 1fr); text-align: start; align-items: center; gap: 10px; background: transparent; }\n.row .ordinal { color: var(--muted); font-size: 12px; align-self: start; margin-top: 1px; font-variant-numeric: tabular-nums; }\n.row-title { overflow-wrap: anywhere; }\n.row .row-state { display: block; color: var(--muted); font-size: 11px; }\n.row[data-playing] { background: var(--control); }\n.row[data-playing] .row-state { color: var(--accent); font-weight: 650; }\n.row[data-browsing] .ordinal { color: var(--accent); font-weight: 730; }\n.row .row-play { font-size: 12px; }\n.batch { flex: none; border-top: 1px solid var(--line); padding: 4px 8px; }\n.batch button, .inline-actions button { font-size: 12px; }\n.inbox-card { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 3px; border-top: 1px solid var(--line); padding: 7px 0; }\n.check { display: grid; place-items: center; width: 44px; height: 44px; }\n.check input { width: 19px; height: 19px; accent-color: var(--accent); }\n.inbox-content { min-width: 0; }\n.inbox-content p { margin: 0 0 4px; overflow-wrap: anywhere; }\n.inbox-content .meta { font-size: 11px; }\n.inbox-content blockquote {\n  margin: 5px 0;\n  border-inline-start: 2px solid var(--line);\n  padding: 0 8px;\n  overflow: auto;\n  max-height: 10rem;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\ntextarea {\n  display: block;\n  width: 100%;\n  min-height: 44px;\n  resize: vertical;\n  padding: 6px 8px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  color: var(--ink);\n  background: transparent;\n}\n.empty { margin: 12px 8px; padding: 12px 0; }\n.sheet-status { margin: 0; padding: 0 14px; }\n.inline-actions { margin-top: 5px; }\n.manual { padding: 6px 10px; }\n@media (max-height: 440px) {\n  .expanded { max-height: max(68px, calc(var(--vh) - var(--dock) - 69px)); }\n  .sheet-head { padding-top: 2px; }\n}\n";
+  var reader_default = ":host {\n  --surface: #f8f9f6;\n  --control: #e9eeea;\n  --ink: #192622;\n  --muted: #4e625b;\n  --line: #d3dfd8;\n  --accent: #235b4a;\n  --accent-ink: #fff;\n  --danger: #9b3034;\n  --shadow: 0 10px 32px #132c2530;\n  --vw: 100vw;\n  --vh: 100dvh;\n  --vx: 0px;\n  --vb: 0px;\n  --dock: 0px;\n  color-scheme: light;\n  font: 14px/1.45 system-ui, -apple-system, sans-serif;\n  color: var(--ink);\n}\n:host([data-dark]) {\n  --surface: #202a26;\n  --control: #303e38;\n  --ink: #edf4ef;\n  --muted: #b5c5bd;\n  --line: #495b52;\n  --accent: #a1dfc6;\n  --accent-ink: #14372b;\n  --danger: #ffabb0;\n  --shadow: 0 10px 32px #0006;\n  color-scheme: dark;\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden] { display: none !important; }\nbutton, select, textarea, input { font: inherit; }\nbutton, select {\n  touch-action: manipulation;\n  border: 0;\n  border-radius: 11px;\n  background: var(--control);\n  color: var(--ink);\n  cursor: pointer;\n  min-inline-size: 44px;\n  min-block-size: 44px;\n  padding: 0 10px;\n}\nbutton:disabled { opacity: .45; cursor: default; }\nbutton:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible {\n  outline: 2px solid var(--accent);\n  outline-offset: 2px;\n}\nbutton.primary { background: var(--accent); color: var(--accent-ink); font-weight: 680; }\nbutton.plain { background: transparent; }\nbutton.danger { color: var(--danger); }\n.bar, .selection, .toast {\n  position: fixed;\n  left: calc(var(--vx) + var(--vw) / 2);\n  transform: translateX(-50%);\n  z-index: 48;\n  width: min(calc(var(--vw) - 16px), 34rem);\n  max-width: calc(var(--vw) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px);\n}\n.bar {\n  bottom: calc(max(var(--dock), env(safe-area-inset-bottom, 0px)) + 7px);\n  border: 1px solid var(--line);\n  border-radius: 17px;\n  box-shadow: var(--shadow);\n  background: var(--surface);\n  overflow: hidden;\n}\n.compact {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) 44px auto auto;\n  align-items: center;\n  gap: 4px;\n  padding: 5px;\n}\n.compact .title {\n  display: flex;\n  flex-direction: column;\n  justify-content: center;\n  text-align: start;\n  min-width: 0;\n}\n.title strong, .title small { display: block; max-width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }\n.title strong { font-size: 14px; }\nsmall, .scope, .meta, .status, .time, .empty { color: var(--muted); }\n.title small { font-size: 11px; }\n.compact .main-play { border-radius: 50%; padding: 0; font-size: 15px; }\n.compact .entry { padding: 0 7px; font-size: 12px; font-weight: 620; }\n.progress-mini { position: absolute; inset: auto 0 0; height: 3px; background: var(--line); }\n.progress-mini > span { display: block; height: 100%; background: var(--accent); width: 0; }\n.expanded {\n  border-bottom: 1px solid var(--line);\n  overflow-y: auto;\n  overscroll-behavior: contain;\n  padding: 8px 11px 10px;\n  max-height: min(19rem, calc(var(--vh) - var(--dock) - 79px));\n}\n.seek { display: block; width: 100%; height: 44px; padding: 0; margin: 0; accent-color: var(--accent); }\n.time { display: flex; justify-content: space-between; margin-top: -4px; font-size: 12px; font-variant-numeric: tabular-nums; }\n.transport { display: grid; grid-template-columns: repeat(5, minmax(44px, 1fr)); gap: 4px; margin: 8px 0; }\n.transport button { padding: 0 3px; font-size: 12px; }\n.options, .secondary, .batch, .inline-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n}\n.options button, .options select, .secondary button { font-size: 12px; }\n.options label { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }\n.secondary { margin-top: 5px; }\n.status { margin: 4px 0; font-size: 12px; overflow-wrap: anywhere; }\n.status:empty { display: none; }\n.setting-debug { margin-inline-start: auto; display: inline-flex; align-items: center; min-height: 44px; gap: 4px; color: var(--muted); font-size: 12px; }\n.setting-debug input { accent-color: var(--accent); }\n.selection, .toast {\n  width: max-content;\n  max-width: min(calc(var(--vw) - 18px), 34rem);\n  bottom: var(--above-bar, calc(var(--dock) + 66px));\n  box-shadow: var(--shadow);\n  background: var(--surface);\n  border: 1px solid var(--line);\n  border-radius: 13px;\n  padding: 4px;\n  display: flex;\n  gap: 4px;\n  align-items: center;\n}\n.selection { z-index: 49; }\n.toast { padding: 8px 13px; margin: 0; font-size: 13px; z-index: 50; }\n.sheet {\n  position: fixed;\n  inset: auto auto var(--vb) calc(var(--vx) + var(--vw) / 2);\n  transform: translateX(-50%);\n  padding: 0;\n  margin: 0;\n  width: min(var(--vw), 40rem);\n  max-width: 100%;\n  max-height: min(calc(var(--vh) - 9px), 38rem);\n  border: 1px solid var(--line);\n  border-radius: 20px 20px 0 0;\n  background: var(--surface);\n  color: var(--ink);\n  box-shadow: var(--shadow);\n  overflow: hidden;\n}\n.sheet::backdrop { background: #07161272; }\n.sheet-inner { display: flex; flex-direction: column; max-height: min(calc(var(--vh) - 12px), 38rem); min-height: min(19rem, 62dvh); padding-bottom: env(safe-area-inset-bottom, 0px); }\n.sheet-head {\n  padding: 7px 11px 3px 15px;\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  gap: 10px;\n  flex: none;\n}\nh2 { font-size: 18px; margin: 0; letter-spacing: .01em; }\n.sheet-body { display: flex; flex-direction: column; min-height: 0; flex: 1; }\n.scope { display: flex; justify-content: space-between; align-items: center; gap: 5px; padding: 0 10px 6px 15px; font-size: 12px; flex: none; }\n.scope button { font-size: 12px; }\n.sheet-scroll {\n  min-height: 0;\n  flex: 1;\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 0 9px 7px;\n  scrollbar-width: thin;\n}\n.row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) 49px;\n  gap: 5px;\n  border-top: 1px solid var(--line);\n  align-items: center;\n}\n.row > button { padding: 6px; }\n.row .jump { display: grid; grid-template-columns: 2ch minmax(0, 1fr); text-align: start; align-items: center; gap: 10px; background: transparent; }\n.row .ordinal { color: var(--muted); font-size: 12px; align-self: start; margin-top: 1px; font-variant-numeric: tabular-nums; }\n.row-title { overflow-wrap: anywhere; }\n.row .row-state { display: block; color: var(--muted); font-size: 11px; }\n.row[data-playing] { background: var(--control); }\n.row[data-playing] .row-state { color: var(--accent); font-weight: 650; }\n.row[data-browsing] .ordinal { color: var(--accent); font-weight: 730; }\n.row .row-play { font-size: 12px; }\n.batch { flex: none; border-top: 1px solid var(--line); padding: 4px 8px; }\n.batch button, .inline-actions button { font-size: 12px; }\n.inbox-card { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 3px; border-top: 1px solid var(--line); padding: 7px 0; }\n.check { display: grid; place-items: center; width: 44px; height: 44px; }\n.check input { width: 19px; height: 19px; accent-color: var(--accent); }\n.inbox-content { min-width: 0; }\n.inbox-content p { margin: 0 0 4px; overflow-wrap: anywhere; }\n.inbox-content .meta { font-size: 11px; }\n.inbox-content blockquote {\n  margin: 5px 0;\n  border-inline-start: 2px solid var(--line);\n  padding: 0 8px;\n  overflow: auto;\n  max-height: 10rem;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\ntextarea {\n  display: block;\n  width: 100%;\n  min-height: 44px;\n  resize: vertical;\n  padding: 6px 8px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  color: var(--ink);\n  background: transparent;\n}\n.empty { margin: 12px 8px; padding: 12px 0; }\n.sheet-status { margin: 0; padding: 0 14px; }\n.inline-actions { margin-top: 5px; }\n.manual { padding: 6px 10px; }\n@media (max-height: 440px) {\n  .expanded { max-height: max(68px, calc(var(--vh) - var(--dock) - 69px)); }\n  .sheet-head { padding-top: 2px; }\n}\n\n.options select { max-inline-size: 100%; }\n.selection { flex-wrap: wrap; }\n.selection button { max-inline-size: 100%; }\n.language-option { max-inline-size: 100%; flex-wrap: wrap; }\n";
 
   // src/ui/mobile.ts
   var HISTORY_PANEL = "__chatgptMobileReaderPanel";
@@ -2197,6 +2676,8 @@ ${text2}` : text2;
   }
   var MobileUI = class {
     actions;
+    locale;
+    t;
     host = document.createElement("chatgpt-mobile-reader");
     root = this.host.attachShadow({ mode: "open" });
     panelId = crypto.randomUUID();
@@ -2226,8 +2707,10 @@ ${text2}` : text2;
     dragging = false;
     composer;
     measure = new ResizeObserver(() => this.layout(this.composer));
-    constructor(actions) {
+    constructor(actions, locale) {
       this.actions = actions;
+      this.locale = locale;
+      this.t = translator(locale);
       try {
         const sheet2 = new CSSStyleSheet();
         sheet2.replaceSync(reader_default);
@@ -2249,7 +2732,6 @@ ${text2}` : text2;
       seek.max = "0";
       seek.step = "0.1";
       seek.value = "0";
-      choiceLabel(seek, "播放进度");
       const times = element("div", "time");
       times.append(element("span", "position", "0:00"), element("span", "duration", "—"));
       expanded.append(
@@ -2265,7 +2747,7 @@ ${text2}` : text2;
       titleControl.type = "button";
       titleControl.setAttribute("aria-controls", expanded.id);
       titleControl.setAttribute("aria-expanded", "false");
-      titleControl.append(element("strong", "", "阅读器"), element("small", "", "展开播放器"));
+      titleControl.append(element("strong", "", this.t("reader")), element("small", "", this.t("expand")));
       compactRow.append(titleControl);
       const progress = element("div", "progress-mini");
       progress.setAttribute("aria-hidden", "true");
@@ -2309,19 +2791,18 @@ ${text2}` : text2;
       });
       const compact = this.read(".compact");
       const toggle = button("▶", this.actions.toggle, "main-play primary");
-      choiceLabel(toggle, "播放");
       compact.append(
         toggle,
-        button("目录", () => this.open("toc"), "entry toc-button"),
-        button("暂存", () => this.open("inbox"), "entry inbox-button")
+        button("", () => this.open("toc"), "entry toc-button"),
+        button(this.t("inbox"), () => this.open("inbox"), "entry inbox-button")
       );
       const transport = this.read(".transport");
       transport.append(
-        button("上一条", () => this.actions.move(-1), "previous"),
-        button("−10 秒", () => this.actions.seek((this.view?.state.position ?? 0) - 10), "back10"),
-        button("播放", this.actions.toggle, "center-play primary"),
-        button("+10 秒", () => this.actions.seek((this.view?.state.position ?? 0) + 10), "ahead10"),
-        button("下一条", () => this.actions.move(1), "next")
+        button("", () => this.actions.move(-1), "previous"),
+        button("", () => this.actions.seek((this.view?.state.position ?? 0) - 10), "back10"),
+        button(this.t("play"), this.actions.toggle, "center-play primary"),
+        button("", () => this.actions.seek((this.view?.state.position ?? 0) + 10), "ahead10"),
+        button("", () => this.actions.move(1), "next")
       );
       const range = this.read(".seek");
       range.addEventListener("pointerdown", () => {
@@ -2344,19 +2825,24 @@ ${text2}` : text2;
       const options = this.read(".options");
       const rate = document.createElement("select");
       rate.className = "rate";
-      choiceLabel(rate, "播放倍速");
       for (const speed of RATES) selectOption(rate, `${speed}×`, String(speed));
       rate.addEventListener("change", () => this.actions.rate(Number(rate.value)));
       const follow = document.createElement("select");
       follow.className = "follow";
-      choiceLabel(follow, "朗读跟随");
-      selectOption(follow, "跟随回答", "answer");
-      selectOption(follow, "跟随段落（估算）", "paragraph");
-      selectOption(follow, "关闭跟随", "off");
+      selectOption(follow, "", "answer");
+      selectOption(follow, "", "paragraph");
+      selectOption(follow, "", "off");
       follow.addEventListener("change", () => this.actions.follow(follow.value));
-      const mode = button("单条朗读", this.actions.continuous, "mode");
+      const mode = button(this.t("single"), this.actions.continuous, "mode");
       mode.setAttribute("aria-pressed", "false");
-      options.append(rate, mode, follow);
+      const language = document.createElement("select");
+      language.className = "language";
+      selectOption(language, "", "auto");
+      for (const [code, name] of Object.entries(languageNames)) selectOption(language, name, code);
+      language.addEventListener("change", () => this.actions.language(isLocale(language.value) ? language.value : "auto"));
+      const languageOption = element("label", "language-option");
+      languageOption.append(element("span", "language-label"), language);
+      options.append(rate, mode, follow, languageOption);
       const secondary = this.read(".secondary");
       const debug = document.createElement("label");
       debug.className = "setting-debug";
@@ -2364,17 +2850,17 @@ ${text2}` : text2;
       check.type = "checkbox";
       check.className = "debug";
       check.addEventListener("change", () => this.actions.debug(check.checked));
-      debug.append(check, "调试");
+      debug.append(check, element("span", "debug-label"));
       secondary.append(
-        button("回到朗读", this.actions.returnTo, "return"),
-        button("标记", this.actions.mark, "mark"),
-        button("下载音频", this.actions.download, "download"),
-        button("重试", this.actions.retry, "retry"),
+        button(this.t("returnAudio"), this.actions.returnTo, "return"),
+        button("", this.actions.mark, "mark"),
+        button("", this.actions.download, "download"),
+        button(this.t("retry"), this.actions.retry, "retry"),
         debug
       );
-      this.closeButton = button("关闭", () => this.close(), "plain");
+      this.closeButton = button("", () => this.close(), "plain");
       this.read(".sheet-head").append(this.closeButton);
-      this.read(".scope", this.toc).append(button("加载更早", this.actions.scan, "scan"));
+      this.read(".scope", this.toc).append(button(this.t("loadOlder"), this.actions.scan, "scan"));
       this.dialog.addEventListener("click", (event) => {
         if (event.target === this.dialog) this.close();
       });
@@ -2382,8 +2868,8 @@ ${text2}` : text2;
         event.preventDefault();
         this.close();
       });
-      this.selectPlayButton = button("从此处附近朗读", this.actions.selectPlay);
-      this.selectionBar.append(button("暂存选中文字", this.actions.selectSave, "primary"), this.selectPlayButton);
+      this.selectPlayButton = button("", this.actions.selectPlay);
+      this.selectionBar.append(button("", this.actions.selectSave, "primary save-selection"), this.selectPlayButton);
       this.selectionBar.addEventListener("pointerdown", (event) => event.preventDefault());
       window.addEventListener("popstate", () => this.onBack());
       this.measure.observe(this.bar);
@@ -2392,7 +2878,35 @@ ${text2}` : text2;
       window.visualViewport?.addEventListener("scroll", () => this.layout(this.composer), { passive: true });
       document.addEventListener("focusin", () => this.layout(this.composer));
       document.addEventListener("focusout", () => requestAnimationFrame(() => this.layout(this.composer)));
+      this.localize();
       document.body.append(this.host);
+    }
+    localize() {
+      this.host.lang = this.locale;
+      const labels = {
+        ".toc-button": "toc",
+        ".previous": "previous",
+        ".next": "next",
+        ".back10": "backTen",
+        ".ahead10": "forwardTen",
+        ".mark": "mark",
+        ".download": "download",
+        ".debug-label": "debug",
+        ".save-selection": "saveSelection",
+        ".language-label": "language",
+        '.follow [value="answer"]': "followAnswer",
+        '.follow [value="paragraph"]': "followParagraph",
+        '.follow [value="off"]': "followOff",
+        '.language [value="auto"]': "autoLanguage"
+      };
+      for (const [selector, key] of Object.entries(labels)) text(this.read(selector), this.t(key));
+      choiceLabel(this.read(".seek"), this.t("seek"));
+      choiceLabel(this.read(".rate"), this.t("rate"));
+      choiceLabel(this.read(".follow"), this.t("follow"));
+      choiceLabel(this.read(".language"), this.t("language"));
+      text(this.closeButton, this.t("close"));
+      text(this.selectPlayButton, this.t("playNear"));
+      if (this.panel) text(this.sheetTitle, this.t(this.panel === "toc" ? "tocTitle" : "inboxTitle"));
     }
     read(selector, from = this.root) {
       return from.querySelector(selector);
@@ -2432,6 +2946,14 @@ ${text2}` : text2;
     render(view) {
       const previous = this.view;
       this.view = view;
+      if (this.locale !== view.locale) {
+        this.locale = view.locale;
+        this.t = translator(view.locale);
+        this.localize();
+        this.rowKey = this.drawerKey = "";
+        this.toast.hidden = true;
+        text(this.bodyStatus, "");
+      }
       if (previous?.id !== view.id) {
         this.selected.clear();
         this.rowKey = this.drawerKey = "";
@@ -2440,9 +2962,9 @@ ${text2}` : text2;
       }
       const state = view.state;
       const live = ["playing", "loading", "buffering"].includes(state.phase);
-      const action = live ? "暂停" : view.canRetry || state.phase === "blocked" ? "继续" : "播放";
+      const action = live ? this.t("pause") : view.canRetry || state.phase === "blocked" ? this.t("resume") : this.t("play");
       text(this.read(".title strong"), view.title);
-      text(this.read(".title small"), view.status || (state.ticket ? timeLabel(state.position) : "展开播放器"));
+      text(this.read(".title small"), view.status || (state.ticket ? timeLabel(state.position) : this.t("expand")));
       const mini = this.read(".main-play");
       text(mini, live ? "Ⅱ" : "▶");
       choiceLabel(mini, action);
@@ -2453,11 +2975,11 @@ ${text2}` : text2;
       this.read(".previous").disabled = !view.playing;
       this.read(".next").disabled = !view.playing;
       this.read(".return").disabled = !view.canReturn;
-      text(this.read(".return"), view.suspended ? "回到朗读 · 恢复跟随" : "回到朗读");
+      text(this.read(".return"), view.suspended ? this.t("resumeFollow") : this.t("returnAudio"));
       this.read(".mark").disabled = !state.ticket || state.position < 0.05;
       this.read(".download").disabled = !state.download;
       this.read(".retry").hidden = !view.canRetry;
-      text(this.read(".retry"), state.phase === "blocked" ? "点按继续" : state.phase === "ended" ? "查找并继续" : "原位置重试");
+      text(this.read(".retry"), state.phase === "blocked" ? this.t("tapResume") : state.phase === "ended" ? this.t("findNext") : this.t("retryPosition"));
       text(this.read(".status", this.expanded), view.status.length > 18 ? view.status : "");
       const range = this.read(".seek");
       if (!this.dragging) {
@@ -2470,13 +2992,14 @@ ${text2}` : text2;
       this.read(".ahead10").disabled = !state.seekEnd;
       text(this.read(".duration"), state.duration ? timeLabel(state.duration) : "—");
       this.read(".progress-mini > span").style.width = state.duration ? `${Math.min(100, state.position / state.duration * 100)}%` : "0";
-      text(this.read(".inbox-button"), view.items.length ? `暂存 ${view.items.length}` : "暂存");
+      text(this.read(".inbox-button"), view.items.length ? this.t("inboxCount", { count: view.items.length }) : this.t("inbox"));
       this.read(".rate").value = String(view.settings.rate);
       this.read(".follow").value = view.settings.follow;
+      this.read(".language").value = view.settings.language;
       this.read(".debug").checked = view.settings.debug;
       const mode = this.read(".mode");
       mode.setAttribute("aria-pressed", String(view.settings.continuous));
-      text(mode, view.settings.continuous ? "连续朗读" : "单条朗读");
+      text(mode, view.settings.continuous ? this.t("continuous") : this.t("single"));
       if (this.panel === "toc") this.renderToc(view);
       if (this.panel === "inbox") this.renderInbox(view);
     }
@@ -2510,7 +3033,7 @@ ${text2}` : text2;
       this.panel = panel;
       this.toc.hidden = panel !== "toc";
       this.inbox.hidden = panel !== "inbox";
-      text(this.sheetTitle, panel === "toc" ? "对话目录" : "阅读暂存");
+      text(this.sheetTitle, panel === "toc" ? this.t("tocTitle") : this.t("inboxTitle"));
       text(this.bodyStatus, "");
       this.selectionBar.hidden = true;
       if (!this.dialog.open) this.dialog.showModal();
@@ -2561,11 +3084,11 @@ ${text2}` : text2;
     }
     renderToc(view) {
       const list = this.read(".sheet-scroll", this.toc);
-      const summary = view.complete ? `当前分支 · ${view.rows.length} 条问答` : `已索引 ${view.rows.length} 条 · 可能还有历史消息`;
+      const summary = view.complete ? this.t("branchCount", { count: view.rows.length }) : this.t("partialCount", { count: view.rows.length });
       text(this.read(".scope span", this.toc), summary);
       const scan = this.read(".scan", this.toc);
       scan.hidden = view.complete;
-      text(scan, view.scanning ? "停止加载" : "加载更早");
+      text(scan, view.scanning ? this.t("stopLoading") : this.t("loadOlder"));
       if (view.rows !== this.rowSource) {
         this.rowSource = view.rows;
         this.signature = JSON.stringify(view.rows.map((row) => [row.id, row.title, row.answer?.state]));
@@ -2578,7 +3101,7 @@ ${text2}` : text2;
         if (!view.rows.length) {
           const empty = document.createElement("p");
           empty.className = "empty";
-          empty.textContent = "页面还没有可索引的问答。";
+          empty.textContent = this.t("noTurns");
           content.append(empty);
         }
         for (const row of view.rows) {
@@ -2593,10 +3116,10 @@ ${text2}` : text2;
           summary2.className = "row-title";
           const indicator = document.createElement("small");
           indicator.className = "row-state";
-          summary2.append(row.title, indicator);
+          summary2.append(row.title || this.t(row.userId ? "attachmentPrompt" : "answer"), indicator);
           title.append(number, summary2);
-          const play = button("朗读", () => this.close(() => this.actions.play(row)), "row-play");
-          choiceLabel(play, `朗读第 ${row.number} 条`);
+          const play = button(this.t("readAloud"), () => this.close(() => this.actions.play(row)), "row-play");
+          choiceLabel(play, this.t("readTurn", { number: row.number }));
           play.disabled = row.answer?.state !== "ready";
           article.append(title, play);
           content.append(article);
@@ -2615,9 +3138,9 @@ ${text2}` : text2;
           article.toggleAttribute("data-browsing", reading);
           const status = rowsById.get(id)?.answer?.state;
           text(this.read(".row-state", article), [
-            playing ? "朗读位置" : "",
-            reading ? "浏览中" : "",
-            status === "generating" ? "生成中" : ""
+            playing ? this.t("playPosition") : "",
+            reading ? this.t("browsing") : "",
+            status === "generating" ? this.t("generatingBadge") : ""
           ].filter(Boolean).join(" · "));
           if (reading) this.read(".jump", article).setAttribute("aria-current", "location");
           else this.read(".jump", article).removeAttribute("aria-current");
@@ -2635,7 +3158,7 @@ ${text2}` : text2;
       if (!view.storageAvailable || !view.items.length) {
         const empty = document.createElement("p");
         empty.className = "empty";
-        empty.textContent = view.storageAvailable ? "选中回答文字或标记音频时间，暂存后可集中处理。" : "本地存储不可用，新增记录可能随页面关闭而丢失。";
+        empty.textContent = view.storageAvailable ? this.t("inboxEmpty") : this.t("storageUnavailable");
         fragment.append(empty);
       }
       for (const item of view.items) {
@@ -2646,7 +3169,7 @@ ${text2}` : text2;
         const box = document.createElement("input");
         box.type = "checkbox";
         box.checked = this.selected.has(item.id);
-        choiceLabel(box, `选择 ${item.title}`);
+        choiceLabel(box, this.t("selectItem", { title: item.title }));
         box.addEventListener("change", () => {
           if (box.checked) this.selected.add(item.id);
           else this.selected.delete(item.id);
@@ -2659,19 +3182,19 @@ ${text2}` : text2;
         title.textContent = item.title;
         const metadata = document.createElement("p");
         metadata.className = "meta";
-        metadata.textContent = `${new Date(item.created).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}` + (item.seconds === void 0 ? "" : ` · 音频 ${timeLabel(item.seconds)}`);
+        metadata.textContent = `${new Date(item.created).toLocaleString(this.locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}` + (item.seconds === void 0 ? "" : " · " + this.t("audioTime", { time: timeLabel(item.seconds) }));
         content.append(title, metadata);
         if (item.quote || item.approximation) {
           const quote = document.createElement("blockquote");
-          quote.textContent = item.quote?.exact ?? `估算段落 · ${item.approximation}`;
+          quote.textContent = item.quote?.exact ?? this.t("approxParagraph", { text: item.approximation ?? "" });
           content.append(quote);
         }
         const note = document.createElement("textarea");
         note.value = item.note;
         note.rows = 1;
         note.maxLength = 1e3;
-        note.placeholder = "添加批注或问题";
-        choiceLabel(note, `批注 ${item.title}`);
+        note.placeholder = this.t("notePlaceholder");
+        choiceLabel(note, this.t("noteLabel", { title: item.title }));
         note.addEventListener("input", () => {
           item.note = note.value;
           this.rowKey = JSON.stringify(view.items.map((entry) => [entry.id, entry.note])) + view.storageAvailable;
@@ -2679,9 +3202,9 @@ ${text2}` : text2;
         });
         const links = document.createElement("div");
         links.className = "inline-actions";
-        links.append(button("返回原文", () => this.close(() => this.actions.openItem(item, false))));
-        if (item.seconds !== void 0) links.append(button("从标记播放", () => this.close(() => this.actions.openItem(item, true))));
-        links.append(button("删除", () => this.actions.remove([item.id]), "plain danger"));
+        links.append(button(this.t("jumpSource"), () => this.close(() => this.actions.openItem(item, false))));
+        if (item.seconds !== void 0) links.append(button(this.t("playMark"), () => this.close(() => this.actions.openItem(item, true))));
+        links.append(button(this.t("delete"), () => this.actions.remove([item.id]), "plain danger"));
         content.append(note, links);
         card.append(label, content);
         fragment.append(card);
@@ -2694,15 +3217,15 @@ ${text2}` : text2;
       const chosen = () => items.filter((item) => this.selected.has(item.id));
       const all = items.length > 0 && this.selected.size === items.length;
       const empty = !chosen().length;
-      const select = button(all ? "取消全选" : "全选", () => {
+      const select = button(all ? this.t("deselectAll") : this.t("selectAll"), () => {
         this.selected = new Set(all ? [] : items.map((item) => item.id));
         this.rowKey = "";
         if (this.view) this.renderInbox(this.view);
       });
-      const copy = button("复制问题", () => this.actions.copy(chosen()));
-      const fill = button("填入输入框", () => this.close(() => this.actions.fill(chosen())), "primary");
-      const remove = button("删除所选", () => this.actions.remove(chosen().map((item) => item.id)), "danger");
-      const clear = button(this.clearArmed ? "确认清空" : "清空", () => {
+      const copy = button(this.t("copyQuestions"), () => this.actions.copy(chosen()));
+      const fill = button(this.t("fillDraft"), () => this.close(() => this.actions.fill(chosen())), "primary");
+      const remove = button(this.t("deleteSelected"), () => this.actions.remove(chosen().map((item) => item.id)), "danger");
+      const clear = button(this.clearArmed ? this.t("confirmClear") : this.t("clearAll"), () => {
         if (this.clearArmed) {
           this.clearArmed = false;
           this.actions.remove(items.map((item) => item.id));
@@ -2714,7 +3237,7 @@ ${text2}` : text2;
       select.disabled = clear.disabled = !items.length;
       copy.disabled = fill.disabled = remove.disabled = empty;
       controls.replaceChildren(select, copy, fill, remove, clear);
-      if (this.clearArmed) controls.append(button("取消", () => {
+      if (this.clearArmed) controls.append(button(this.t("cancel"), () => {
         this.clearArmed = false;
         this.batch(items);
       }, "plain"));
@@ -2726,33 +3249,33 @@ ${text2}` : text2;
       box.value = value;
       box.readOnly = true;
       box.rows = 4;
-      choiceLabel(box, "手动复制的问题列表");
+      choiceLabel(box, this.t("manualCopyLabel"));
       this.bodyStatus.before(box);
       box.focus();
       box.select();
       this.dialog.addEventListener("close", () => box.remove(), { once: true });
-      this.message("长按选中文本并复制。");
+      this.message(this.t("manualCopy"));
     }
   };
 
   // src/main.ts
   var FAULT = {
-    startup: "站点尚未启动朗读，请原位置重试。",
-    interrupted: "朗读意外停止，已保留播放位置。",
-    network: "网络或缓冲超时，已保留播放位置。",
-    decoder: "音频解码失败，已保留播放位置。",
-    source: "原音频已卸载，点按可重试。",
-    truncated: "音频可能提前结束，已保留位置。",
-    position: "该音频未能定位到保存位置。"
+    startup: "faultStartup",
+    interrupted: "faultInterrupted",
+    network: "faultNetwork",
+    decoder: "faultDecoder",
+    source: "faultSource",
+    truncated: "faultTruncated",
+    position: "faultPosition"
   };
   var NOTICE = {
-    locating: "正在定位原文和原生朗读按钮…",
-    missing: "回答或原生朗读入口暂时无法定位。",
-    "next-locate": "下一条尚未挂载，点按定位并继续。",
-    "next-gap": "当前索引缺少相邻回答，请加载历史或滚动后重查。",
-    generating: "正在等待回答生成或准备好朗读。",
-    complete: "已播到当前分支末尾。",
-    changed: "当前对话分支已变化，请重新选择回答。"
+    locating: "noticeLocating",
+    missing: "noticeMissing",
+    "next-locate": "noticeNextLocate",
+    "next-gap": "noticeNextGap",
+    generating: "noticeGenerating",
+    complete: "noticeComplete",
+    changed: "noticeChanged"
   };
   var MobileReader = class {
     adapter = new ChatGPTAdapter();
@@ -2761,6 +3284,8 @@ ${text2}` : text2;
     inbox = new ReadingInbox(this.storage);
     mapper = new TextAudioMapper();
     settings = this.storage.settings();
+    locale = resolveLocale(this.settings.language, navigator.languages);
+    t = translator(this.locale);
     follow = new FollowReading(this.adapter, this.mapper, () => this.settings.follow);
     capture = new NativeAudioCapture({
       ticket: (messageId2) => this.queue.ticketFor(messageId2),
@@ -2818,6 +3343,7 @@ ${text2}` : text2;
           else if (follow === "off") this.follow.reset();
         },
         debug: (debug) => this.updateSettings({ debug }),
+        language: (language) => this.updateSettings({ language }),
         returnTo: () => void this.returnTo(),
         retry: () => {
           this.stopMovement();
@@ -2825,7 +3351,7 @@ ${text2}` : text2;
         },
         download: () => {
           const row = this.queue.trackId && this.index.get(this.queue.trackId);
-          if (!this.queue.download(row ? `ChatGPT-回答-${row.number}` : "ChatGPT-朗读")) this.ui?.message("音频还未完整留存。");
+          if (!this.queue.download(row ? this.t("downloadName", { number: row.number }) : this.t("readAloudName"))) this.ui?.message(this.t("noDownload"));
         },
         mark: () => this.mark(),
         selectSave: () => this.saveSelection(),
@@ -2840,10 +3366,10 @@ ${text2}` : text2;
         remove: (ids) => this.remove(ids),
         copy: (items) => void this.copy(items),
         fill: (items) => {
-          if (this.adapter.fillDraft(combineQuestions(items))) this.ui?.message("已填入草稿。");
-          else this.ui?.message("当前页面没有可写入的输入框，请使用复制问题。");
+          if (this.adapter.fillDraft(combineQuestions(items, this.t))) this.ui?.message(this.t("draftFilled"));
+          else this.ui?.message(this.t("draftMissing"));
         }
-      });
+      }, this.locale);
       this.adapter.watch(() => this.routeChanged(), () => this.refresh());
       this.reloadItems();
       this.queue.rate(this.settings.rate);
@@ -2894,6 +3420,7 @@ ${text2}` : text2;
         this.queue.reset();
         this.stopMovement();
       });
+      window.addEventListener("languagechange", () => this.updateLocale());
       window.addEventListener("storage", (event) => {
         if (this.adapter.id && this.storage.matchesStorageChange(this.adapter.id, event.key)) this.reloadItems();
       });
@@ -2982,7 +3509,7 @@ ${text2}` : text2;
           } catch {
           }
         }
-        if (typeof MediaMetadata !== "undefined") session.metadata = new MediaMetadata({ title: "ChatGPT 朗读" });
+        if (typeof MediaMetadata !== "undefined") session.metadata = new MediaMetadata({ title: this.t("readAloudName") });
       } else if (!value.ticket && !this.queue.trackId && this.mediaControls) {
         for (const action of ["play", "pause", "seekbackward", "seekforward", "seekto", "previoustrack", "nexttrack"]) {
           try {
@@ -3002,12 +3529,12 @@ ${text2}` : text2;
     }
     currentStatus() {
       const value = this.snapshot;
-      if (this.queue.notice) return NOTICE[this.queue.notice];
-      if (value.phase === "blocked") return "浏览器需要一次点按才能继续播放。";
-      if (value.fault) return FAULT[value.fault];
-      if (value.phase === "loading") return "正在载入原生音频…";
-      if (value.phase === "buffering") return "正在缓冲…";
-      if (value.phase === "ended") return "本条朗读结束。";
+      if (this.queue.notice) return this.t(NOTICE[this.queue.notice]);
+      if (value.phase === "blocked") return this.t("blocked");
+      if (value.fault) return this.t(FAULT[value.fault]);
+      if (value.phase === "loading") return this.t("loading");
+      if (value.phase === "buffering") return this.t("buffering");
+      if (value.phase === "ended") return this.t("ended");
       return "";
     }
     render() {
@@ -3019,7 +3546,7 @@ ${text2}` : text2;
         const track = this.queue.trackId;
         const bookmark = id && !track ? this.storage.checkpoint(id) : void 0;
         const row = this.index.get(track ?? bookmark?.answerId ?? this.reading ?? "");
-        const title = row ? `${row.number}. ${row.title}` : track || bookmark ? "历史回答" : "阅读器";
+        const title = row ? `${row.number}. ${row.title || this.t(row.userId ? "attachmentPrompt" : "answer")}` : track || bookmark ? this.t("historyAnswer") : this.t("reader");
         const value = this.snapshot;
         const canRetry = ["error", "blocked"].includes(value.phase) || ["missing", "next-locate", "next-gap"].includes(this.queue.notice ?? "");
         this.ui?.render({
@@ -3027,7 +3554,8 @@ ${text2}` : text2;
           title,
           state: value,
           settings: this.settings,
-          status: this.currentStatus() || (bookmark ? `继续上次播放 · ${timeLabel(bookmark.seconds)}` : ""),
+          locale: this.locale,
+          status: this.currentStatus() || (bookmark ? this.t("resumePrevious", { time: timeLabel(bookmark.seconds) }) : ""),
           canRetry,
           canReturn: Boolean(track),
           canStart: Boolean(track || bookmark || this.index.rows.some((entry) => entry.answer?.state === "ready")),
@@ -3064,6 +3592,17 @@ ${text2}` : text2;
     updateSettings(change) {
       this.settings = { ...this.settings, ...change };
       this.storage.saveSettings(this.settings);
+      this.updateLocale();
+    }
+    updateLocale() {
+      const locale = resolveLocale(this.settings.language, navigator.languages);
+      if (locale !== this.locale) {
+        this.locale = locale;
+        this.t = translator(locale);
+        if (this.mediaControls && navigator.mediaSession?.metadata) {
+          navigator.mediaSession.metadata.title = this.t("readAloudName");
+        }
+      }
       this.render();
     }
     stopMovement() {
@@ -3084,7 +3623,7 @@ ${text2}` : text2;
       this.render();
       try {
         await this.adapter.loadOlder(controller.signal);
-        if (!controller.signal.aborted) this.ui?.message("已更新目录中的可见历史。");
+        if (!controller.signal.aborted) this.ui?.message(this.t("historyUpdated"));
       } finally {
         if (this.movement === controller) {
           this.stopMovement();
@@ -3098,11 +3637,11 @@ ${text2}` : text2;
       if (this.adapter.isMounted(id)) return true;
       const controller = new AbortController();
       this.movement = controller;
-      this.ui?.message("正在滚动查找原文…");
+      this.ui?.message(this.t("locateSource"));
       const found = await this.adapter.locate(id, controller.signal, () => this.queue.relative(id));
       if (controller.signal.aborted) return false;
       this.movement = void 0;
-      if (!found) this.ui?.message("暂时找不到原文。请加载更早消息或切换回原来的分支。");
+      if (!found) this.ui?.message(this.t("sourceMissing"));
       return found;
     }
     async jump(id, item) {
@@ -3113,7 +3652,7 @@ ${text2}` : text2;
       const body = this.adapter.body(id);
       const target = body && item?.quote ? quoteElement(body, item.quote) : body && item?.seconds !== void 0 && this.snapshot.ticket?.id === id ? this.mapper.at(body, item.seconds, this.snapshot.duration)?.element : void 0;
       this.adapter.reveal(id, target, Boolean(target));
-      if (item?.quote && !target) this.ui?.message("已回到原回答，选区文字可能已修改。");
+      if (item?.quote && !target) this.ui?.message(this.t("quoteChanged"));
       return true;
     }
     async returnTo() {
@@ -3153,7 +3692,7 @@ ${text2}` : text2;
       this.inbox.add(id, { answerId: saved.id, title: this.title(saved.id), quote: saved.quote });
       this.resetSelection();
       this.reloadItems();
-      this.ui?.message(saved.truncated ? "已暂存选区前 6000 个字符。" : "已暂存选中文字。");
+      this.ui?.message(saved.truncated ? this.t("savedPartial") : this.t("savedSelection"));
     }
     playSelection() {
       const selected = this.selection;
@@ -3180,10 +3719,12 @@ ${text2}` : text2;
         approximation: paragraph ? paragraph.text.slice(0, 350) : void 0
       });
       this.reloadItems();
-      this.ui?.message(`已标记 ${timeLabel(value.position)}。`);
+      this.ui?.message(this.t("marked", { time: timeLabel(value.position) }));
     }
     title(id) {
-      return this.index.get(id)?.title ?? "历史回答";
+      const row = this.index.get(id);
+      if (!row) return this.t("historyAnswer");
+      return row.title || this.t(row.userId ? "attachmentPrompt" : "answer");
     }
     reloadItems() {
       this.items = this.adapter.id ? this.storage.items(this.adapter.id) : [];
@@ -3193,13 +3734,13 @@ ${text2}` : text2;
       if (!this.adapter.id) return;
       this.follow.suspend();
       this.storage.saveItem(this.adapter.id, { ...item, note });
-      if (!this.storage.available) this.ui?.message("批注暂时只能保存在当前页面。");
+      if (!this.storage.available) this.ui?.message(this.t("noteVolatile"));
     }
     remove(ids) {
       if (!this.adapter.id) return;
       this.storage.removeItems(this.adapter.id, ids);
       this.reloadItems();
-      this.ui?.message(`已删除 ${ids.length} 条暂存。`);
+      this.ui?.message(this.t("removed", { count: ids.length }));
     }
     openItem(item, play) {
       if (play && item.seconds !== void 0) {
@@ -3211,11 +3752,11 @@ ${text2}` : text2;
       } else void this.jump(item.answerId, item);
     }
     async copy(items) {
-      const value = combineQuestions(items);
+      const value = combineQuestions(items, this.t);
       if (!value) return;
       try {
         await navigator.clipboard.writeText(value);
-        this.ui?.message("已复制问题列表。");
+        this.ui?.message(this.t("copied"));
       } catch {
         this.ui?.showCopyText(value);
       }

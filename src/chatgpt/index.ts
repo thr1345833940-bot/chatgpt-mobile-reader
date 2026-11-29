@@ -94,7 +94,7 @@ function addRows(items: Turn[], mounted: Set<string>, busy: boolean): Row[] {
     previousOrder = item.order;
     if (item.user) {
       latestUser = {
-        id: item.user.id, userId: item.user.id, title: item.user.text || '附件或空白提问',
+        id: item.user.id, userId: item.user.id, title: item.user.text,
         number: rows.length + 1, group, order: item.order, rank: rows.length,
         mounted: mounted.has(item.user.id),
       };
@@ -109,7 +109,7 @@ function addRows(items: Turn[], mounted: Set<string>, busy: boolean): Row[] {
     } else {
       rows.push({
         id: item.answer.id, answer: item.answer, userId: latestUser?.userId,
-        title: latestUser?.title || item.answer.text || '回答',
+        title: latestUser?.title ?? item.answer.text,
         number: rows.length + 1, group, order: item.order, rank: rows.length,
         mounted: mounted.has(item.answer.id),
       });

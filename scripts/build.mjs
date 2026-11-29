@@ -12,7 +12,12 @@ const header = `// ==UserScript==
 // @name         ChatGPT Mobile Reader
 // @namespace    chatgpt-mobile-reader
 // @version      ${version}
-// @description  ChatGPT 原生朗读、连续播放、对话目录和阅读暂存
+// @description  A mobile-first reader for ChatGPT with native audio, continuous playback, conversation navigation, and a reading inbox.
+// @description:zh-CN ChatGPT 原生朗读、连续播放、对话目录和阅读暂存
+// @description:zh-TW ChatGPT 原生朗讀、連續播放、對話目錄和閱讀暫存
+// @description:ja ChatGPT の読み上げに連続再生、会話の目次、読書メモを追加
+// @homepageURL  https://github.com/thr1345833940-bot/chatgpt-mobile-reader
+// @supportURL   https://github.com/thr1345833940-bot/chatgpt-mobile-reader/issues
 // @match        https://chatgpt.com/*
 // @run-at       document-start
 // @sandbox      raw

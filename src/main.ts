@@ -7,27 +7,28 @@ import { FollowReading } from './reading/follow.ts';
 import { combineQuestions, quoteElement, quoteSelection, ReadingInbox, timeLabel } from './reading/inbox.ts';
 import { TextAudioMapper } from './reading/mapper.ts';
 import { type InboxItem, type Quote, type Settings, StorageAdapter } from './reading/storage.ts';
+import { resolveLocale, translator, type MessageKey } from './i18n/index.ts';
 import { MobileUI } from './ui/mobile.ts';
 
 interface SavedSelection { id: string; quote: Quote; fraction?: number; truncated: boolean }
 const FAULT = {
-  startup: '站点尚未启动朗读，请原位置重试。',
-  interrupted: '朗读意外停止，已保留播放位置。',
-  network: '网络或缓冲超时，已保留播放位置。',
-  decoder: '音频解码失败，已保留播放位置。',
-  source: '原音频已卸载，点按可重试。',
-  truncated: '音频可能提前结束，已保留位置。',
-  position: '该音频未能定位到保存位置。',
-};
+  startup: 'faultStartup',
+  interrupted: 'faultInterrupted',
+  network: 'faultNetwork',
+  decoder: 'faultDecoder',
+  source: 'faultSource',
+  truncated: 'faultTruncated',
+  position: 'faultPosition',
+} as const satisfies Record<string, MessageKey>;
 const NOTICE = {
-  locating: '正在定位原文和原生朗读按钮…',
-  missing: '回答或原生朗读入口暂时无法定位。',
-  'next-locate': '下一条尚未挂载，点按定位并继续。',
-  'next-gap': '当前索引缺少相邻回答，请加载历史或滚动后重查。',
-  generating: '正在等待回答生成或准备好朗读。',
-  complete: '已播到当前分支末尾。',
-  changed: '当前对话分支已变化，请重新选择回答。',
-};
+  locating: 'noticeLocating',
+  missing: 'noticeMissing',
+  'next-locate': 'noticeNextLocate',
+  'next-gap': 'noticeNextGap',
+  generating: 'noticeGenerating',
+  complete: 'noticeComplete',
+  changed: 'noticeChanged',
+} as const satisfies Record<string, MessageKey>;
 
 class MobileReader {
   private adapter = new ChatGPTAdapter();
@@ -36,6 +37,8 @@ class MobileReader {
   private inbox = new ReadingInbox(this.storage);
   private mapper = new TextAudioMapper();
   private settings = this.storage.settings();
+  private locale = resolveLocale(this.settings.language, navigator.languages);
+  private t = translator(this.locale);
   private follow = new FollowReading(this.adapter, this.mapper, () => this.settings.follow);
   private capture: NativeAudioCapture = new NativeAudioCapture({
     ticket: messageId => this.queue.ticketFor(messageId),
@@ -87,11 +90,12 @@ class MobileReader {
         else if (follow === 'off') this.follow.reset();
       },
       debug: debug => this.updateSettings({ debug }),
+      language: language => this.updateSettings({ language }),
       returnTo: () => void this.returnTo(),
       retry: () => { this.stopMovement(); this.queue.retry(); },
       download: () => {
         const row = this.queue.trackId && this.index.get(this.queue.trackId);
-        if (!this.queue.download(row ? `ChatGPT-回答-${row.number}` : 'ChatGPT-朗读')) this.ui?.message('音频还未完整留存。');
+        if (!this.queue.download(row ? this.t('downloadName', { number: row.number }) : this.t('readAloudName'))) this.ui?.message(this.t('noDownload'));
       },
       mark: () => this.mark(),
       selectSave: () => this.saveSelection(),
@@ -104,10 +108,10 @@ class MobileReader {
       remove: ids => this.remove(ids),
       copy: items => void this.copy(items),
       fill: items => {
-        if (this.adapter.fillDraft(combineQuestions(items))) this.ui?.message('已填入草稿。');
-        else this.ui?.message('当前页面没有可写入的输入框，请使用复制问题。');
+        if (this.adapter.fillDraft(combineQuestions(items, this.t))) this.ui?.message(this.t('draftFilled'));
+        else this.ui?.message(this.t('draftMissing'));
       },
-    });
+    }, this.locale);
     this.adapter.watch(() => this.routeChanged(), () => this.refresh());
     this.reloadItems();
     this.queue.rate(this.settings.rate);
@@ -160,6 +164,7 @@ class MobileReader {
       this.queue.reset();
       this.stopMovement();
     });
+    window.addEventListener('languagechange', () => this.updateLocale());
     window.addEventListener('storage', event => {
       if (this.adapter.id && this.storage.matchesStorageChange(this.adapter.id, event.key)) this.reloadItems();
     });
@@ -245,7 +250,7 @@ class MobileReader {
       for (const [action, handler] of Object.entries(handlers)) {
         try { session.setActionHandler(action as MediaSessionAction, handler); } catch { /* Optional platform action. */ }
       }
-      if (typeof MediaMetadata !== 'undefined') session.metadata = new MediaMetadata({ title: 'ChatGPT 朗读' });
+      if (typeof MediaMetadata !== 'undefined') session.metadata = new MediaMetadata({ title: this.t('readAloudName') });
     } else if (!value.ticket && !this.queue.trackId && this.mediaControls) {
       for (const action of ['play', 'pause', 'seekbackward', 'seekforward', 'seekto', 'previoustrack', 'nexttrack'] as const) {
         try { session.setActionHandler(action, null); } catch { /* Unsupported platform action. */ }
@@ -263,12 +268,12 @@ class MobileReader {
 
   private currentStatus(): string {
     const value = this.snapshot;
-    if (this.queue.notice) return NOTICE[this.queue.notice];
-    if (value.phase === 'blocked') return '浏览器需要一次点按才能继续播放。';
-    if (value.fault) return FAULT[value.fault];
-    if (value.phase === 'loading') return '正在载入原生音频…';
-    if (value.phase === 'buffering') return '正在缓冲…';
-    if (value.phase === 'ended') return '本条朗读结束。';
+    if (this.queue.notice) return this.t(NOTICE[this.queue.notice]);
+    if (value.phase === 'blocked') return this.t('blocked');
+    if (value.fault) return this.t(FAULT[value.fault]);
+    if (value.phase === 'loading') return this.t('loading');
+    if (value.phase === 'buffering') return this.t('buffering');
+    if (value.phase === 'ended') return this.t('ended');
     return '';
   }
 
@@ -281,13 +286,13 @@ class MobileReader {
       const track = this.queue.trackId;
       const bookmark = id && !track ? this.storage.checkpoint(id) : undefined;
       const row = this.index.get(track ?? bookmark?.answerId ?? this.reading ?? '');
-      const title = row ? `${row.number}. ${row.title}` : track || bookmark ? '历史回答' : '阅读器';
+      const title = row ? `${row.number}. ${row.title || this.t(row.userId ? 'attachmentPrompt' : 'answer')}` : track || bookmark ? this.t('historyAnswer') : this.t('reader');
       const value = this.snapshot;
       const canRetry = ['error', 'blocked'].includes(value.phase)
         || ['missing', 'next-locate', 'next-gap'].includes(this.queue.notice ?? '');
       this.ui?.render({
-        id, title, state: value, settings: this.settings,
-        status: this.currentStatus() || (bookmark ? `继续上次播放 · ${timeLabel(bookmark.seconds)}` : ''),
+        id, title, state: value, settings: this.settings, locale: this.locale,
+        status: this.currentStatus() || (bookmark ? this.t('resumePrevious', { time: timeLabel(bookmark.seconds) }) : ''),
         canRetry, canReturn: Boolean(track), canStart: Boolean(track || bookmark || this.index.rows.some(entry => entry.answer?.state === 'ready')),
         suspended: this.follow.suspended && this.settings.follow !== 'off',
         rows: this.index.rows, playing: track, browsing: this.reading, complete: this.index.complete,
@@ -318,6 +323,18 @@ class MobileReader {
   private updateSettings(change: Partial<Settings>): void {
     this.settings = { ...this.settings, ...change };
     this.storage.saveSettings(this.settings);
+    this.updateLocale();
+  }
+
+  private updateLocale(): void {
+    const locale = resolveLocale(this.settings.language, navigator.languages);
+    if (locale !== this.locale) {
+      this.locale = locale;
+      this.t = translator(locale);
+      if (this.mediaControls && navigator.mediaSession?.metadata) {
+        navigator.mediaSession.metadata.title = this.t('readAloudName');
+      }
+    }
     this.render();
   }
 
@@ -336,7 +353,7 @@ class MobileReader {
     this.render();
     try {
       await this.adapter.loadOlder(controller.signal);
-      if (!controller.signal.aborted) this.ui?.message('已更新目录中的可见历史。');
+      if (!controller.signal.aborted) this.ui?.message(this.t('historyUpdated'));
     } finally {
       if (this.movement === controller) { this.stopMovement(); this.refresh(); }
     }
@@ -348,11 +365,11 @@ class MobileReader {
     if (this.adapter.isMounted(id)) return true;
     const controller = new AbortController();
     this.movement = controller;
-    this.ui?.message('正在滚动查找原文…');
+    this.ui?.message(this.t('locateSource'));
     const found = await this.adapter.locate(id, controller.signal, () => this.queue.relative(id));
     if (controller.signal.aborted) return false;
     this.movement = undefined;
-    if (!found) this.ui?.message('暂时找不到原文。请加载更早消息或切换回原来的分支。');
+    if (!found) this.ui?.message(this.t('sourceMissing'));
     return found;
   }
 
@@ -366,7 +383,7 @@ class MobileReader {
       : body && item?.seconds !== undefined && this.snapshot.ticket?.id === id
         ? this.mapper.at(body, item.seconds, this.snapshot.duration)?.element : undefined;
     this.adapter.reveal(id, target, Boolean(target));
-    if (item?.quote && !target) this.ui?.message('已回到原回答，选区文字可能已修改。');
+    if (item?.quote && !target) this.ui?.message(this.t('quoteChanged'));
     return true;
   }
 
@@ -410,7 +427,7 @@ class MobileReader {
     this.inbox.add(id, { answerId: saved.id, title: this.title(saved.id), quote: saved.quote });
     this.resetSelection();
     this.reloadItems();
-    this.ui?.message(saved.truncated ? '已暂存选区前 6000 个字符。' : '已暂存选中文字。');
+    this.ui?.message(saved.truncated ? this.t('savedPartial') : this.t('savedSelection'));
   }
 
   private playSelection(): void {
@@ -438,10 +455,14 @@ class MobileReader {
       approximation: paragraph ? paragraph.text.slice(0, 350) : undefined,
     });
     this.reloadItems();
-    this.ui?.message(`已标记 ${timeLabel(value.position)}。`);
+    this.ui?.message(this.t('marked', { time: timeLabel(value.position) }));
   }
 
-  private title(id: string): string { return this.index.get(id)?.title ?? '历史回答'; }
+  private title(id: string): string {
+    const row = this.index.get(id);
+    if (!row) return this.t('historyAnswer');
+    return row.title || this.t(row.userId ? 'attachmentPrompt' : 'answer');
+  }
 
   private reloadItems(): void {
     this.items = this.adapter.id ? this.storage.items(this.adapter.id) : [];
@@ -452,14 +473,14 @@ class MobileReader {
     if (!this.adapter.id) return;
     this.follow.suspend();
     this.storage.saveItem(this.adapter.id, { ...item, note });
-    if (!this.storage.available) this.ui?.message('批注暂时只能保存在当前页面。');
+    if (!this.storage.available) this.ui?.message(this.t('noteVolatile'));
   }
 
   private remove(ids: string[]): void {
     if (!this.adapter.id) return;
     this.storage.removeItems(this.adapter.id, ids);
     this.reloadItems();
-    this.ui?.message(`已删除 ${ids.length} 条暂存。`);
+    this.ui?.message(this.t('removed', { count: ids.length }));
   }
 
   private openItem(item: InboxItem, play: boolean): void {
@@ -473,11 +494,11 @@ class MobileReader {
   }
 
   private async copy(items: InboxItem[]): Promise<void> {
-    const value = combineQuestions(items);
+    const value = combineQuestions(items, this.t);
     if (!value) return;
     try {
       await navigator.clipboard.writeText(value);
-      this.ui?.message('已复制问题列表。');
+      this.ui?.message(this.t('copied'));
     } catch { this.ui?.showCopyText(value); }
   }
 }

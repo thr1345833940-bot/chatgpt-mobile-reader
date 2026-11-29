@@ -1,3 +1,4 @@
+import { isLocale, languageNames, translator, type LanguagePreference, type Locale, type MessageKey, type Translate } from '../i18n/index.ts';
 import type { Playback } from '../audio/engine.ts';
 import type { Row } from '../chatgpt/index.ts';
 import { timeLabel } from '../reading/inbox.ts';
@@ -15,6 +16,7 @@ interface Actions {
   continuous(): void;
   follow(mode: Settings['follow']): void;
   debug(on: boolean): void;
+  language(preference: LanguagePreference): void;
   returnTo(): void;
   retry(): void;
   download(): void;
@@ -36,6 +38,7 @@ export interface View {
   title: string;
   state: Playback;
   settings: Settings;
+  locale: Locale;
   status: string;
   canRetry: boolean;
   canReturn: boolean;
@@ -87,6 +90,8 @@ function choiceLabel(control: HTMLElement, label: string): void { control.setAtt
 
 export class MobileUI {
   private actions: Actions;
+  private locale: Locale;
+  private t: Translate;
   private host = document.createElement('chatgpt-mobile-reader');
   private root = this.host.attachShadow({ mode: 'open' });
   private panelId = crypto.randomUUID();
@@ -117,8 +122,10 @@ export class MobileUI {
   private composer?: HTMLElement;
   private measure = new ResizeObserver(() => this.layout(this.composer));
 
-  constructor(actions: Actions) {
+  constructor(actions: Actions, locale: Locale) {
     this.actions = actions;
+    this.locale = locale;
+    this.t = translator(locale);
     try {
       const sheet = new CSSStyleSheet();
       sheet.replaceSync(styles);
@@ -137,7 +144,6 @@ export class MobileUI {
     expanded.hidden = true;
     const seek = element('input', 'seek');
     seek.type = 'range'; seek.min = '0'; seek.max = '0'; seek.step = '0.1'; seek.value = '0';
-    choiceLabel(seek, '播放进度');
     const times = element('div', 'time');
     times.append(element('span', 'position', '0:00'), element('span', 'duration', '—'));
     expanded.append(seek, times, element('div', 'transport'), element('div', 'options'),
@@ -147,7 +153,7 @@ export class MobileUI {
     titleControl.type = 'button';
     titleControl.setAttribute('aria-controls', expanded.id);
     titleControl.setAttribute('aria-expanded', 'false');
-    titleControl.append(element('strong', '', '阅读器'), element('small', '', '展开播放器'));
+    titleControl.append(element('strong', '', this.t('reader')), element('small', '', this.t('expand')));
     compactRow.append(titleControl);
     const progress = element('div', 'progress-mini');
     progress.setAttribute('aria-hidden', 'true');
@@ -193,17 +199,16 @@ export class MobileUI {
     });
     const compact = this.read('.compact');
     const toggle = button('▶', this.actions.toggle, 'main-play primary');
-    choiceLabel(toggle, '播放');
-    compact.append(toggle, button('目录', () => this.open('toc'), 'entry toc-button'),
-      button('暂存', () => this.open('inbox'), 'entry inbox-button'));
+    compact.append(toggle, button('', () => this.open('toc'), 'entry toc-button'),
+      button(this.t('inbox'), () => this.open('inbox'), 'entry inbox-button'));
 
     const transport = this.read('.transport');
     transport.append(
-      button('上一条', () => this.actions.move(-1), 'previous'),
-      button('−10 秒', () => this.actions.seek((this.view?.state.position ?? 0) - 10), 'back10'),
-      button('播放', this.actions.toggle, 'center-play primary'),
-      button('+10 秒', () => this.actions.seek((this.view?.state.position ?? 0) + 10), 'ahead10'),
-      button('下一条', () => this.actions.move(1), 'next'),
+      button('', () => this.actions.move(-1), 'previous'),
+      button('', () => this.actions.seek((this.view?.state.position ?? 0) - 10), 'back10'),
+      button(this.t('play'), this.actions.toggle, 'center-play primary'),
+      button('', () => this.actions.seek((this.view?.state.position ?? 0) + 10), 'ahead10'),
+      button('', () => this.actions.move(1), 'next'),
     );
 
     const range = this.read<HTMLInputElement>('.seek');
@@ -224,19 +229,24 @@ export class MobileUI {
     const options = this.read('.options');
     const rate = document.createElement('select');
     rate.className = 'rate';
-    choiceLabel(rate, '播放倍速');
     for (const speed of RATES) selectOption(rate, `${speed}×`, String(speed));
     rate.addEventListener('change', () => this.actions.rate(Number(rate.value)));
     const follow = document.createElement('select');
     follow.className = 'follow';
-    choiceLabel(follow, '朗读跟随');
-    selectOption(follow, '跟随回答', 'answer');
-    selectOption(follow, '跟随段落（估算）', 'paragraph');
-    selectOption(follow, '关闭跟随', 'off');
+    selectOption(follow, '', 'answer');
+    selectOption(follow, '', 'paragraph');
+    selectOption(follow, '', 'off');
     follow.addEventListener('change', () => this.actions.follow(follow.value as Settings['follow']));
-    const mode = button('单条朗读', this.actions.continuous, 'mode');
+    const mode = button(this.t('single'), this.actions.continuous, 'mode');
     mode.setAttribute('aria-pressed', 'false');
-    options.append(rate, mode, follow);
+    const language = document.createElement('select');
+    language.className = 'language';
+    selectOption(language, '', 'auto');
+    for (const [code, name] of Object.entries(languageNames)) selectOption(language, name, code);
+    language.addEventListener('change', () => this.actions.language(isLocale(language.value) ? language.value : 'auto'));
+    const languageOption = element('label', 'language-option');
+    languageOption.append(element('span', 'language-label'), language);
+    options.append(rate, mode, follow, languageOption);
 
     const secondary = this.read('.secondary');
     const debug = document.createElement('label');
@@ -245,22 +255,22 @@ export class MobileUI {
     check.type = 'checkbox';
     check.className = 'debug';
     check.addEventListener('change', () => this.actions.debug(check.checked));
-    debug.append(check, '调试');
+    debug.append(check, element('span', 'debug-label'));
     secondary.append(
-      button('回到朗读', this.actions.returnTo, 'return'),
-      button('标记', this.actions.mark, 'mark'),
-      button('下载音频', this.actions.download, 'download'),
-      button('重试', this.actions.retry, 'retry'),
+      button(this.t('returnAudio'), this.actions.returnTo, 'return'),
+      button('', this.actions.mark, 'mark'),
+      button('', this.actions.download, 'download'),
+      button(this.t('retry'), this.actions.retry, 'retry'),
       debug,
     );
 
-    this.closeButton = button('关闭', () => this.close(), 'plain');
+    this.closeButton = button('', () => this.close(), 'plain');
     this.read('.sheet-head').append(this.closeButton);
-    this.read('.scope', this.toc).append(button('加载更早', this.actions.scan, 'scan'));
+    this.read('.scope', this.toc).append(button(this.t('loadOlder'), this.actions.scan, 'scan'));
     this.dialog.addEventListener('click', event => { if (event.target === this.dialog) this.close(); });
     this.dialog.addEventListener('cancel', event => { event.preventDefault(); this.close(); });
-    this.selectPlayButton = button('从此处附近朗读', this.actions.selectPlay);
-    this.selectionBar.append(button('暂存选中文字', this.actions.selectSave, 'primary'), this.selectPlayButton);
+    this.selectPlayButton = button('', this.actions.selectPlay);
+    this.selectionBar.append(button('', this.actions.selectSave, 'primary save-selection'), this.selectPlayButton);
     this.selectionBar.addEventListener('pointerdown', event => event.preventDefault());
     window.addEventListener('popstate', () => this.onBack());
     this.measure.observe(this.bar);
@@ -269,7 +279,28 @@ export class MobileUI {
     window.visualViewport?.addEventListener('scroll', () => this.layout(this.composer), { passive: true });
     document.addEventListener('focusin', () => this.layout(this.composer));
     document.addEventListener('focusout', () => requestAnimationFrame(() => this.layout(this.composer)));
+    this.localize();
     document.body.append(this.host);
+  }
+
+  private localize(): void {
+    this.host.lang = this.locale;
+    const labels: Record<string, MessageKey> = {
+      '.toc-button': 'toc', '.previous': 'previous', '.next': 'next',
+      '.back10': 'backTen', '.ahead10': 'forwardTen', '.mark': 'mark',
+      '.download': 'download', '.debug-label': 'debug', '.save-selection': 'saveSelection',
+      '.language-label': 'language',
+      '.follow [value="answer"]': 'followAnswer', '.follow [value="paragraph"]': 'followParagraph',
+      '.follow [value="off"]': 'followOff', '.language [value="auto"]': 'autoLanguage',
+    };
+    for (const [selector, key] of Object.entries(labels)) text(this.read(selector), this.t(key));
+    choiceLabel(this.read('.seek'), this.t('seek'));
+    choiceLabel(this.read('.rate'), this.t('rate'));
+    choiceLabel(this.read('.follow'), this.t('follow'));
+    choiceLabel(this.read('.language'), this.t('language'));
+    text(this.closeButton, this.t('close'));
+    text(this.selectPlayButton, this.t('playNear'));
+    if (this.panel) text(this.sheetTitle, this.t(this.panel === 'toc' ? 'tocTitle' : 'inboxTitle'));
   }
 
   private read<T extends HTMLElement = HTMLElement>(selector: string, from: ParentNode = this.root): T {
@@ -311,6 +342,14 @@ export class MobileUI {
   render(view: View): void {
     const previous = this.view;
     this.view = view;
+    if (this.locale !== view.locale) {
+      this.locale = view.locale;
+      this.t = translator(view.locale);
+      this.localize();
+      this.rowKey = this.drawerKey = '';
+      this.toast.hidden = true;
+      text(this.bodyStatus, '');
+    }
     if (previous?.id !== view.id) {
       this.selected.clear();
       this.rowKey = this.drawerKey = '';
@@ -319,9 +358,9 @@ export class MobileUI {
     }
     const state = view.state;
     const live = ['playing', 'loading', 'buffering'].includes(state.phase);
-    const action = live ? '暂停' : view.canRetry || state.phase === 'blocked' ? '继续' : '播放';
+    const action = live ? this.t('pause') : view.canRetry || state.phase === 'blocked' ? this.t('resume') : this.t('play');
     text(this.read('.title strong'), view.title);
-    text(this.read('.title small'), view.status || (state.ticket ? timeLabel(state.position) : '展开播放器'));
+    text(this.read('.title small'), view.status || (state.ticket ? timeLabel(state.position) : this.t('expand')));
     const mini = this.read<HTMLButtonElement>('.main-play');
     text(mini, live ? 'Ⅱ' : '▶');
     choiceLabel(mini, action);
@@ -332,11 +371,11 @@ export class MobileUI {
     this.read<HTMLButtonElement>('.previous').disabled = !view.playing;
     this.read<HTMLButtonElement>('.next').disabled = !view.playing;
     this.read<HTMLButtonElement>('.return').disabled = !view.canReturn;
-    text(this.read('.return'), view.suspended ? '回到朗读 · 恢复跟随' : '回到朗读');
+    text(this.read('.return'), view.suspended ? this.t('resumeFollow') : this.t('returnAudio'));
     this.read<HTMLButtonElement>('.mark').disabled = !state.ticket || state.position < 0.05;
     this.read<HTMLButtonElement>('.download').disabled = !state.download;
     this.read<HTMLButtonElement>('.retry').hidden = !view.canRetry;
-    text(this.read('.retry'), state.phase === 'blocked' ? '点按继续' : state.phase === 'ended' ? '查找并继续' : '原位置重试');
+    text(this.read('.retry'), state.phase === 'blocked' ? this.t('tapResume') : state.phase === 'ended' ? this.t('findNext') : this.t('retryPosition'));
     text(this.read('.status', this.expanded), view.status.length > 18 ? view.status : '');
     const range = this.read<HTMLInputElement>('.seek');
     if (!this.dragging) {
@@ -349,13 +388,14 @@ export class MobileUI {
     this.read<HTMLButtonElement>('.ahead10').disabled = !state.seekEnd;
     text(this.read('.duration'), state.duration ? timeLabel(state.duration) : '—');
     this.read('.progress-mini > span').style.width = state.duration ? `${Math.min(100, state.position / state.duration * 100)}%` : '0';
-    text(this.read('.inbox-button'), view.items.length ? `暂存 ${view.items.length}` : '暂存');
+    text(this.read('.inbox-button'), view.items.length ? this.t('inboxCount', { count: view.items.length }) : this.t('inbox'));
     this.read<HTMLSelectElement>('.rate').value = String(view.settings.rate);
     this.read<HTMLSelectElement>('.follow').value = view.settings.follow;
+    this.read<HTMLSelectElement>('.language').value = view.settings.language;
     this.read<HTMLInputElement>('.debug').checked = view.settings.debug;
     const mode = this.read('.mode');
     mode.setAttribute('aria-pressed', String(view.settings.continuous));
-    text(mode, view.settings.continuous ? '连续朗读' : '单条朗读');
+    text(mode, view.settings.continuous ? this.t('continuous') : this.t('single'));
     if (this.panel === 'toc') this.renderToc(view);
     if (this.panel === 'inbox') this.renderInbox(view);
   }
@@ -391,7 +431,7 @@ export class MobileUI {
     this.panel = panel;
     this.toc.hidden = panel !== 'toc';
     this.inbox.hidden = panel !== 'inbox';
-    text(this.sheetTitle, panel === 'toc' ? '对话目录' : '阅读暂存');
+    text(this.sheetTitle, panel === 'toc' ? this.t('tocTitle') : this.t('inboxTitle'));
     text(this.bodyStatus, '');
     this.selectionBar.hidden = true;
     if (!this.dialog.open) this.dialog.showModal();
@@ -441,12 +481,12 @@ export class MobileUI {
 
   private renderToc(view: View): void {
     const list = this.read('.sheet-scroll', this.toc);
-    const summary = view.complete ? `当前分支 · ${view.rows.length} 条问答`
-      : `已索引 ${view.rows.length} 条 · 可能还有历史消息`;
+    const summary = view.complete ? this.t('branchCount', { count: view.rows.length })
+      : this.t('partialCount', { count: view.rows.length });
     text(this.read('.scope span', this.toc), summary);
     const scan = this.read<HTMLButtonElement>('.scan', this.toc);
     scan.hidden = view.complete;
-    text(scan, view.scanning ? '停止加载' : '加载更早');
+    text(scan, view.scanning ? this.t('stopLoading') : this.t('loadOlder'));
     if (view.rows !== this.rowSource) {
       this.rowSource = view.rows;
       this.signature = JSON.stringify(view.rows.map(row => [row.id, row.title, row.answer?.state]));
@@ -459,7 +499,7 @@ export class MobileUI {
       if (!view.rows.length) {
         const empty = document.createElement('p');
         empty.className = 'empty';
-        empty.textContent = '页面还没有可索引的问答。';
+        empty.textContent = this.t('noTurns');
         content.append(empty);
       }
       for (const row of view.rows) {
@@ -474,10 +514,10 @@ export class MobileUI {
         summary.className = 'row-title';
         const indicator = document.createElement('small');
         indicator.className = 'row-state';
-        summary.append(row.title, indicator);
+        summary.append(row.title || this.t(row.userId ? 'attachmentPrompt' : 'answer'), indicator);
         title.append(number, summary);
-        const play = button('朗读', () => this.close(() => this.actions.play(row)), 'row-play');
-        choiceLabel(play, `朗读第 ${row.number} 条`);
+        const play = button(this.t('readAloud'), () => this.close(() => this.actions.play(row)), 'row-play');
+        choiceLabel(play, this.t('readTurn', { number: row.number }));
         play.disabled = row.answer?.state !== 'ready';
         article.append(title, play);
         content.append(article);
@@ -496,7 +536,7 @@ export class MobileUI {
         article.toggleAttribute('data-browsing', reading);
         const status = rowsById.get(id)?.answer?.state;
         text(this.read('.row-state', article), [
-          playing ? '朗读位置' : '', reading ? '浏览中' : '', status === 'generating' ? '生成中' : '',
+          playing ? this.t('playPosition') : '', reading ? this.t('browsing') : '', status === 'generating' ? this.t('generatingBadge') : '',
         ].filter(Boolean).join(' · '));
         if (reading) this.read('.jump', article).setAttribute('aria-current', 'location');
         else this.read('.jump', article).removeAttribute('aria-current');
@@ -515,8 +555,8 @@ export class MobileUI {
     if (!view.storageAvailable || !view.items.length) {
       const empty = document.createElement('p');
       empty.className = 'empty';
-      empty.textContent = view.storageAvailable ? '选中回答文字或标记音频时间，暂存后可集中处理。'
-        : '本地存储不可用，新增记录可能随页面关闭而丢失。';
+      empty.textContent = view.storageAvailable ? this.t('inboxEmpty')
+        : this.t('storageUnavailable');
       fragment.append(empty);
     }
     for (const item of view.items) {
@@ -527,7 +567,7 @@ export class MobileUI {
       const box = document.createElement('input');
       box.type = 'checkbox';
       box.checked = this.selected.has(item.id);
-      choiceLabel(box, `选择 ${item.title}`);
+      choiceLabel(box, this.t('selectItem', { title: item.title }));
       box.addEventListener('change', () => {
         if (box.checked) this.selected.add(item.id);
         else this.selected.delete(item.id);
@@ -540,20 +580,20 @@ export class MobileUI {
       title.textContent = item.title;
       const metadata = document.createElement('p');
       metadata.className = 'meta';
-      metadata.textContent = `${new Date(item.created).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`
-        + (item.seconds === undefined ? '' : ` · 音频 ${timeLabel(item.seconds)}`);
+      metadata.textContent = `${new Date(item.created).toLocaleString(this.locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`
+        + (item.seconds === undefined ? '' : ' · ' + this.t('audioTime', { time: timeLabel(item.seconds) }));
       content.append(title, metadata);
       if (item.quote || item.approximation) {
         const quote = document.createElement('blockquote');
-        quote.textContent = item.quote?.exact ?? `估算段落 · ${item.approximation}`;
+        quote.textContent = item.quote?.exact ?? this.t('approxParagraph', { text: item.approximation ?? '' });
         content.append(quote);
       }
       const note = document.createElement('textarea');
       note.value = item.note;
       note.rows = 1;
       note.maxLength = 1000;
-      note.placeholder = '添加批注或问题';
-      choiceLabel(note, `批注 ${item.title}`);
+      note.placeholder = this.t('notePlaceholder');
+      choiceLabel(note, this.t('noteLabel', { title: item.title }));
       note.addEventListener('input', () => {
         item.note = note.value;
         this.rowKey = JSON.stringify(view.items.map(entry => [entry.id, entry.note])) + view.storageAvailable;
@@ -561,9 +601,9 @@ export class MobileUI {
       });
       const links = document.createElement('div');
       links.className = 'inline-actions';
-      links.append(button('返回原文', () => this.close(() => this.actions.openItem(item, false))));
-      if (item.seconds !== undefined) links.append(button('从标记播放', () => this.close(() => this.actions.openItem(item, true))));
-      links.append(button('删除', () => this.actions.remove([item.id]), 'plain danger'));
+      links.append(button(this.t('jumpSource'), () => this.close(() => this.actions.openItem(item, false))));
+      if (item.seconds !== undefined) links.append(button(this.t('playMark'), () => this.close(() => this.actions.openItem(item, true))));
+      links.append(button(this.t('delete'), () => this.actions.remove([item.id]), 'plain danger'));
       content.append(note, links);
       card.append(label, content);
       fragment.append(card);
@@ -577,15 +617,15 @@ export class MobileUI {
     const chosen = () => items.filter(item => this.selected.has(item.id));
     const all = items.length > 0 && this.selected.size === items.length;
     const empty = !chosen().length;
-    const select = button(all ? '取消全选' : '全选', () => {
+    const select = button(all ? this.t('deselectAll') : this.t('selectAll'), () => {
       this.selected = new Set(all ? [] : items.map(item => item.id));
       this.rowKey = '';
       if (this.view) this.renderInbox(this.view);
     });
-    const copy = button('复制问题', () => this.actions.copy(chosen()));
-    const fill = button('填入输入框', () => this.close(() => this.actions.fill(chosen())), 'primary');
-    const remove = button('删除所选', () => this.actions.remove(chosen().map(item => item.id)), 'danger');
-    const clear = button(this.clearArmed ? '确认清空' : '清空', () => {
+    const copy = button(this.t('copyQuestions'), () => this.actions.copy(chosen()));
+    const fill = button(this.t('fillDraft'), () => this.close(() => this.actions.fill(chosen())), 'primary');
+    const remove = button(this.t('deleteSelected'), () => this.actions.remove(chosen().map(item => item.id)), 'danger');
+    const clear = button(this.clearArmed ? this.t('confirmClear') : this.t('clearAll'), () => {
       if (this.clearArmed) {
         this.clearArmed = false;
         this.actions.remove(items.map(item => item.id));
@@ -597,7 +637,7 @@ export class MobileUI {
     select.disabled = clear.disabled = !items.length;
     copy.disabled = fill.disabled = remove.disabled = empty;
     controls.replaceChildren(select, copy, fill, remove, clear);
-    if (this.clearArmed) controls.append(button('取消', () => { this.clearArmed = false; this.batch(items); }, 'plain'));
+    if (this.clearArmed) controls.append(button(this.t('cancel'), () => { this.clearArmed = false; this.batch(items); }, 'plain'));
   }
 
   showCopyText(value: string): void {
@@ -607,11 +647,11 @@ export class MobileUI {
     box.value = value;
     box.readOnly = true;
     box.rows = 4;
-    choiceLabel(box, '手动复制的问题列表');
+    choiceLabel(box, this.t('manualCopyLabel'));
     this.bodyStatus.before(box);
     box.focus();
     box.select();
     this.dialog.addEventListener('close', () => box.remove(), { once: true });
-    this.message('长按选中文本并复制。');
+    this.message(this.t('manualCopy'));
   }
 }

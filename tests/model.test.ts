@@ -1,3 +1,4 @@
+import { translator } from '../src/i18n/index.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ConversationIndex, parseBranch, type BranchMessage, type Turn } from '../src/chatgpt/index.ts';
@@ -79,7 +80,7 @@ test('a repeated quote prefers its original context and question exports include
   assert.equal(quoteOffset(text, { exact: excerpt, offset: 0, before: '另一处', after: '二' }), text.lastIndexOf(excerpt));
   assert.equal(timeLabel(3723), '1:02:03');
   assert.equal(combineQuestions([{ id: 'a', answerId: 'answer', title: '问题', note: '我的批注',
-    created: 12, seconds: 75, quote: { exact: excerpt, offset: 0, before: '', after: '' } }]),
+    created: 12, seconds: 75, quote: { exact: excerpt, offset: 0, before: '', after: '' } }], translator('zh-CN')),
   '1. 问题（1:15）\n> 片段\n我的批注');
 });
 
