@@ -93,10 +93,10 @@ export class AudioEngine {
     session.tick = window.setInterval(() => this.check(session), 1100);
   }
 
-  attach(media: NativeMedia): void {
+  attach(media: NativeMedia): boolean {
     const session = this.session;
-    if (!session || media.capture.ticket !== session.ticket || session.ownsAudio) return;
-    if (session.audio === media.audio && session.native?.url === media.url) return;
+    if (!session || media.capture.ticket !== session.ticket || session.ownsAudio) return false;
+    if (session.audio === media.audio && session.native?.url === media.url) return session.wanted;
     if (session.audio && session.audio !== media.audio) {
       session.listeners?.abort();
       session.audio.pause();
@@ -109,10 +109,8 @@ export class AudioEngine {
     this.tune(media.audio);
     if (session.target) this.muteForSeek(session);
     this.watch(session, media.audio);
-    if (!session.wanted) queueMicrotask(() => {
-      if (this.session === session && !session.wanted) media.audio.pause();
-    });
-    else this.update('loading');
+    if (session.wanted) this.update('loading');
+    return session.wanted;
   }
 
   rejected(ticket: Ticket, media: HTMLAudioElement, error: unknown): void {
@@ -414,8 +412,10 @@ export class AudioEngine {
     this.measure(session);
     if (!session.wanted) return;
     const now = performance.now();
-    const activity = Math.max(session.requestedAt, session.progressedAt, this.capture.activity(session.ticket));
-    if (now - activity > (session.target || session.awaitingCopy ? 62_000 : 25_000)) {
+    const received = this.capture.activity(session.ticket);
+    const activity = Math.max(session.requestedAt, session.progressedAt, received);
+    const patience = session.target || session.awaitingCopy || (!session.audio && received > 0) ? 64_000 : 25_000;
+    if (now - activity > patience) {
       this.fail(!session.audio ? 'startup' : session.target ? 'position' : 'network');
       return;
     }

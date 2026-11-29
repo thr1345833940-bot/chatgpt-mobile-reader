@@ -59,9 +59,14 @@ export function parseBranch(value: unknown): BranchMessage[] | undefined {
     const role = record(message?.author)?.role;
     const hidden = record(message?.metadata)?.is_visually_hidden_from_conversation;
     const content = record(message?.content);
-    const text = Array.isArray(content?.parts)
-      ? summarize(content.parts.filter((part): part is string => typeof part === 'string').join(' ').slice(0, 1000))
-      : '';
+    let sample = '';
+    if (Array.isArray(content?.parts)) {
+      for (const part of content.parts) {
+        if (typeof part === 'string') sample += part.slice(0, 650 - sample.length) + ' ';
+        if (sample.length >= 650) break;
+      }
+    }
+    const text = summarize(sample);
     const display = !hidden && (!message?.recipient || message.recipient === 'all')
       && (!message?.channel || message.channel === 'final');
     if (display && (role === 'user' || (role === 'assistant' && text))) {
@@ -132,7 +137,9 @@ export class ConversationIndex {
   private observed = new Map<number, Turn>();
   private branch?: BranchMessage[];
   private graphPositions?: Map<string, number>;
-  private invalid = new Set<string>();
+  private invalid = new Map<string, number>();
+  private lastConfirmed?: string;
+  revision = 0;
   rows: Row[] = [];
   complete = false;
   newest = false;
@@ -142,6 +149,8 @@ export class ConversationIndex {
     this.observed.clear();
     this.branch = this.graphPositions = undefined;
     this.invalid.clear();
+    this.lastConfirmed = undefined;
+    this.revision = 0;
     this.rows = [];
     this.complete = this.newest = this.busy = false;
   }
@@ -164,13 +173,15 @@ export class ConversationIndex {
         return previous && changed(previous, turn);
       })?.order;
       if (changedAt !== undefined) {
+        this.revision++;
         const stillMounted = new Set(turns.map(turn => turn.order));
         const visibleById = new Map(visible.map(message => [message.id, message]));
         for (const [position, old] of this.observed) {
           if (position < changedAt) continue;
           const current = old.answer && visibleById.get(old.answer.id);
           if (old.answer && (!current || (old.answer.state === 'ready' && old.answer.text !== current.text))) {
-            this.invalid.add(old.answer.id);
+            this.invalid.set(old.answer.id, this.revision);
+            if (old.answer.id === this.lastConfirmed) this.lastConfirmed = undefined;
           }
           if (!stillMounted.has(position)) this.observed.delete(position);
         }
@@ -179,9 +190,10 @@ export class ConversationIndex {
       for (const turn of turns) this.observed.set(turn.order!, turn);
       // Limit stale, detached metadata in exceptionally large chats.
       while (this.observed.size > 4000) this.observed.delete(this.observed.keys().next().value!);
-      while (this.invalid.size > 4000) this.invalid.delete(this.invalid.values().next().value!);
+      while (this.invalid.size > 4000) this.invalid.delete(this.invalid.keys().next().value!);
     }
 
+    if (newest && !busy && turns.length) this.lastConfirmed = [...turns].reverse().find(turn => turn.answer)?.answer?.id;
     const positions = this.graphPositions;
     const matches = visible.map(message => positions?.get(message.nativeId ?? message.id) ?? -1);
     const aligned = matches.length > 0 && matches.every((position, index) => position >= 0
@@ -210,8 +222,8 @@ export class ConversationIndex {
     return this.rows.find(row => row.id === id || row.userId === id);
   }
 
-  invalidated(id: string): boolean {
-    return this.invalid.has(id);
+  invalidated(id: string, since: number): boolean {
+    return (this.invalid.get(id) ?? 0) > since;
   }
 
   step(id: string, direction: -1 | 1): { kind: 'track'; row: Row } | { kind: 'end' | 'gap' | 'generating' } {
@@ -226,7 +238,7 @@ export class ConversationIndex {
       if (candidate.answer?.state === 'unavailable') return { kind: 'gap' };
     }
     if (direction === 1 && this.busy) return { kind: 'generating' };
-    if (this.complete || (direction === 1 && this.newest)) return { kind: 'end' };
+    if (this.complete || (direction === 1 && row.id === this.lastConfirmed)) return { kind: 'end' };
     return { kind: 'gap' };
   }
 }

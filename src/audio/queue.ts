@@ -32,6 +32,7 @@ export class PlaybackQueue {
   private intent?: Intent;
   private waiting?: 'generating' | 'locate' | 'gap';
   private started = false;
+  private revision = 0;
   private lastPhase?: Playback['phase'];
   notice?: Notice;
 
@@ -68,6 +69,15 @@ export class PlaybackQueue {
   }
 
   open(id: string, target?: Target, duration = 0): void {
+    const value = this.engine.snapshot;
+    if (this.intent?.id === id && target && ['playing', 'paused', 'buffering', 'blocked'].includes(value.phase)) {
+      const position = 'seconds' in target ? target.seconds : target.fraction * value.duration;
+      if (position >= 0 && ('seconds' in target || value.duration) && value.seekEnd > position + 0.2) {
+        this.engine.seek(position);
+        if (value.phase === 'paused' || value.phase === 'blocked') this.engine.resume();
+        return;
+      }
+    }
     if (this.intent?.id === id && !target && this.engine.snapshot.phase !== 'ended'
         && ['playing', 'paused', 'blocked', 'buffering', 'loading'].includes(this.engine.snapshot.phase)) {
       if (this.engine.snapshot.phase === 'paused' || this.engine.snapshot.phase === 'blocked') this.engine.resume();
@@ -139,6 +149,7 @@ export class PlaybackQueue {
     this.notice = undefined;
     const ticket = { serial: ++this.serial, conversation, id, nativeId };
     this.currentTicket = ticket;
+    this.revision = this.index.revision;
     if (nativeId) this.recent.set(nativeId, ticket);
     while (this.recent.size > 12) this.recent.delete(this.recent.keys().next().value!);
     this.engine.begin(ticket, intent.target, intent.duration);
@@ -156,7 +167,7 @@ export class PlaybackQueue {
   }
 
   refresh(): void {
-    if (this.intent && this.index.invalidated(this.intent.id) && !this.adapter.isMounted(this.intent.id)) {
+    if (this.intent && this.index.invalidated(this.intent.id, this.revision) && this.notice !== 'locating') {
       this.reset();
       this.notice = 'changed';
       this.publish();
@@ -192,6 +203,7 @@ export class PlaybackQueue {
   }
 
   private recover(ticket: Ticket): void {
+    this.options.sync();
     const value = this.engine.snapshot;
     const intent = this.intent;
     if (!intent || !this.isCurrent(ticket) || value.phase !== 'error' || value.fault === 'position') return;
@@ -222,7 +234,6 @@ export class PlaybackQueue {
     if (step.kind === 'track') {
       if (manual || step.row.mounted || this.options.follows()) {
         this.open(step.row.id);
-        if (manual) return;
       } else {
         this.notice = 'next-locate'; this.waiting = 'locate'; this.publish();
       }
@@ -243,7 +254,8 @@ export class PlaybackQueue {
       this.publish();
       return;
     }
-    this.engine.pause();
+    if (this.engine.snapshot.phase === 'ended') this.publish();
+    else this.engine.pause();
   }
 
   toggle(): boolean {

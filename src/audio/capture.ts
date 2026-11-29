@@ -32,6 +32,7 @@ interface Transfer extends Retained {
   idle?: number;
   prefix: Uint8Array;
   claimed: boolean;
+  cancelled?: boolean;
   detach: () => void;
 }
 
@@ -57,7 +58,7 @@ export interface NativeMedia {
 interface Hooks {
   ticket(messageId?: string): Ticket | undefined;
   isCurrent(ticket: Ticket): boolean;
-  attach(media: NativeMedia): void;
+  attach(media: NativeMedia): boolean;
   rejected(ticket: Ticket, media: HTMLAudioElement, error: unknown): void;
   history(id: string, branch: BranchMessage[]): void;
 }
@@ -145,6 +146,7 @@ export class NativeAudioCapture {
   private buffers = new WeakMap<SourceBuffer, ObjectSource>();
   private blobTransfers = new WeakMap<Blob, Transfer>();
   private retainedObjects = new WeakSet<object>();
+  private resolving = new WeakMap<HTMLAudioElement, Promise<void>>();
   private historyJobs = new Map<string, AbortController>();
   private nativePlay = HTMLMediaElement.prototype.play;
   private hooks: Hooks;
@@ -191,8 +193,11 @@ export class NativeAudioCapture {
       if (this instanceof HTMLAudioElement) {
         try { media = capture.resolve(this); } catch { /* The native action remains usable. */ }
       }
-      if (media && !capture.hooks.isCurrent(media.capture.ticket)) return Promise.resolve();
-      if (media) capture.hooks.attach(media);
+      if (media && (!capture.hooks.isCurrent(media.capture.ticket) || !capture.hooks.attach(media))) return Promise.resolve();
+      if (!media && this instanceof HTMLAudioElement) {
+        const source = capture.objects.get(this.src || this.currentSrc);
+        if (source && source.candidates.length > 1) return capture.resolveWhileMuted(this, source);
+      }
       const result = capture.nativePlay.call(this);
       if (media) void result.catch(error => capture.hooks.rejected(media!.capture.ticket, media!.audio, error));
       return result;
@@ -215,6 +220,7 @@ export class NativeAudioCapture {
       if (transfer.ticket !== ticket) continue;
       clearTimeout(transfer.idle);
       transfer.detach();
+      transfer.cancelled = true;
       transfer.copy.abort();
       transfer.request.abort();
       transfer.blob = undefined;
@@ -257,19 +263,21 @@ export class NativeAudioCapture {
       this.finish(transfer, request.signal.aborted ? 'unavailable' : 'truncated');
       throw error;
     }
-    if (transfer.completion !== 'pending') return response;
+    transfer.activity = performance.now();
     if (!response.ok || response.status === 206 || !audioType(response.headers.get('content-type') ?? 'application/octet-stream')) {
       this.finish(transfer, response.ok ? 'unavailable' : 'truncated');
       return response;
     }
     try {
-      // Borrow the existing stream, with a separate idle deadline renewed by each chunk.
-      void readBody(response.clone(), AUDIO_LIMIT, copy.signal, part => {
-        transfer.prefix = appendPrefix(transfer.prefix, part);
-        this.progress(transfer);
-      }).then(blob => this.finish(transfer, 'complete', blob), error => {
-        this.finish(transfer, error instanceof IncompleteBody && !copy.signal.aborted ? 'truncated' : 'unavailable');
-      });
+      if (transfer.completion === 'pending') {
+        // Borrow the existing stream, with a separate idle deadline renewed by each chunk.
+        void readBody(response.clone(), AUDIO_LIMIT, copy.signal, part => {
+          transfer.prefix = appendPrefix(transfer.prefix, part);
+          this.progress(transfer);
+        }).then(blob => this.finish(transfer, 'complete', blob), error => {
+          this.finish(transfer, error instanceof IncompleteBody && !copy.signal.aborted ? 'truncated' : 'unavailable');
+        });
+      }
       const originalBlob = response.blob.bind(response);
       response.blob = async () => {
         const blob = await originalBlob();
@@ -303,7 +311,7 @@ export class NativeAudioCapture {
     if (!isMediaSource && !tagged && (!blob || !audioType(blob.type))) return;
     const now = performance.now();
     const candidates = tagged ? [tagged] : [...this.transfers].filter(transfer =>
-      !transfer.claimed && now - transfer.activity < IDLE_LIMIT);
+      !transfer.claimed && (!transfer.cancelled || transfer.prefix.length > 0) && now - transfer.activity < IDLE_LIMIT);
     const source: ObjectSource = { candidates, transfer: tagged, streaming: isMediaSource, verifiedFile: Boolean(tagged && blob?.size) };
     if (blob && blob.size <= AUDIO_LIMIT && blob.size > 0) {
       source.blob = blob;
@@ -350,7 +358,7 @@ export class NativeAudioCapture {
     if (object) {
       if (!object.candidates.length && !object.blob) {
         // A MediaSource can be created just before the site initiates its request.
-        object.candidates = [...this.transfers].filter(transfer => !transfer.claimed
+        object.candidates = [...this.transfers].filter(transfer => !transfer.claimed && (!transfer.cancelled || transfer.prefix.length > 0)
           && performance.now() - transfer.activity < IDLE_LIMIT);
       }
       if (!object.transfer) {
@@ -358,7 +366,10 @@ export class NativeAudioCapture {
           ? object.candidates.filter(transfer => matchesPrefix(object.prefix!, transfer))
           : [];
         if (candidates.length === 1) object.transfer = candidates[0];
-        else if (object.candidates.length === 1) object.transfer = object.candidates[0];
+        else if (object.candidates.length === 1) {
+          const only = object.candidates[0];
+          if (!object.prefix || object.prefix.length < 256 || only.prefix.length < object.prefix.length) object.transfer = only;
+        }
       }
       if (!object.transfer) return;
       object.transfer.claimed = true;
@@ -369,6 +380,49 @@ export class NativeAudioCapture {
     const ticket = this.hooks.ticket(messageId(path));
     if (!ticket) return;
     return { audio, url, capture: { ticket, completion: 'unavailable', hold: false, activity: performance.now() }, direct: true };
+  }
+
+  /**
+   * MSE may create its URL before any bytes identify the source. If a switch
+   * left two candidates, decode muted until the prefix can prove the owner.
+   */
+  private resolveWhileMuted(audio: HTMLAudioElement, source: ObjectSource): Promise<void> {
+    const pending = this.resolving.get(audio);
+    if (pending) return pending;
+    if (source.candidates.every(candidate => !this.hooks.isCurrent(candidate.ticket))) return Promise.resolve();
+
+    const url = audio.src || audio.currentSrc;
+    const initialMute = audio.muted;
+    audio.muted = true;
+    const play = this.nativeResume(audio).then(async () => {
+      for (let attempt = 0; attempt < 14 && (audio.src || audio.currentSrc) === url; attempt++) {
+        const media = this.resolve(audio);
+        if (media) {
+          if (!this.hooks.isCurrent(media.capture.ticket)) audio.pause();
+          audio.muted = initialMute;
+          if (!this.hooks.isCurrent(media.capture.ticket) || !this.hooks.attach(media)) audio.pause();
+          return;
+        }
+        await new Promise<void>(resolve => window.setTimeout(resolve, 35));
+      }
+      if ((audio.src || audio.currentSrc) !== url) return;
+      const prefix = source.prefix;
+      const unrelated = prefix && prefix.length >= 256
+        && source.candidates.every(candidate => candidate.prefix.length >= prefix.length && !matchesPrefix(prefix, candidate));
+      if (!unrelated) audio.pause();
+      audio.muted = initialMute;
+    }, error => {
+      if ((audio.src || audio.currentSrc) === url) {
+        audio.muted = initialMute;
+        const media = this.resolve(audio);
+        if (media && this.hooks.isCurrent(media.capture.ticket) && this.hooks.attach(media)) {
+          this.hooks.rejected(media.capture.ticket, audio, error);
+        }
+      }
+      throw error;
+    }).finally(() => this.resolving.delete(audio));
+    this.resolving.set(audio, play);
+    return play;
   }
 
   async readHistory(id: string, response: Response): Promise<void> {

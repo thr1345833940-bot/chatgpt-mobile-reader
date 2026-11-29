@@ -1,0 +1,276 @@
+import { readFile } from 'node:fs/promises';
+import { expect, test, type Page } from '@playwright/test';
+
+interface Fixture {
+  active?: { id: string; audio: HTMLAudioElement };
+  scroller: HTMLElement;
+  stats: { requests: string[]; plays: string[]; submitted: number; overlap: number };
+  blockNext(): void;
+  finish(): void;
+  generate(): void;
+  navigate(id: string): void;
+  replaceBranch(index: number): void;
+  scroll(ratio: number): void;
+  select(answer: string, paragraph?: number): void;
+}
+
+declare global {
+  interface Window {
+    fixture: Fixture;
+    fixtureBlockPlay?: boolean;
+    fixtureCopied?: string;
+  }
+}
+
+const script = await readFile(new URL('../dist/chatgpt-mobile-reader.user.js', import.meta.url), 'utf8');
+const permissionsFixture = `
+  const play = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function () {
+    if (window.fixtureBlockPlay) {
+      window.fixtureBlockPlay = false;
+      return Promise.reject(new DOMException('Fixture requires a tap', 'NotAllowedError'));
+    }
+    return play.call(this);
+  };
+`;
+
+async function open(page: Page, query = '', id = 'alpha'): Promise<void> {
+  await page.addInitScript({ content: '(function(){' + permissionsFixture + '\n' + script + '\n})()' });
+  await page.goto('/c/' + id + (query ? '?' + query : ''));
+  await expect(page.locator('.toc-button')).toBeVisible();
+}
+
+async function chapter(page: Page, number: number): Promise<void> {
+  await page.locator('.toc-button').click();
+  await page.getByRole('button', { name: '朗读第 ' + number + ' 条', exact: true }).click();
+  await expect(page.locator('.sheet')).not.toBeVisible();
+}
+
+async function expand(page: Page): Promise<void> {
+  if (await page.locator('.expanded').isHidden()) await page.locator('.compact .title').click();
+  await expect(page.locator('.expanded')).toBeVisible();
+}
+
+function seek(page: Page, seconds: number) { return page.getByRole('slider', { name: '播放进度' }).fill(String(seconds)); }
+
+async function active(page: Page, id: string): Promise<void> {
+  await expect.poll(() => page.evaluate(() => window.fixture.active?.id)).toBe(id);
+  await expect(page.locator('.main-play')).toHaveAttribute('aria-label', '暂停');
+  await expect.poll(() => page.evaluate(() => !window.fixture.active?.audio.paused)).toBe(true);
+}
+
+test('legacy 10-turn chat plays native media, seeks, retains 3× and downloads the same audio', async ({ page }) => {
+  await open(page, 'legacy=1&turns=10&seconds=80');
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await expand(page);
+  await expect(page.locator('.duration')).toHaveText('1:20');
+  await page.getByLabel('播放倍速').selectOption('3');
+  await expect.poll(() => page.evaluate(() => window.fixture.active?.audio.playbackRate)).toBe(3);
+  await seek(page, 17);
+  await page.locator('.ahead10').click();
+  await expect.poll(() => page.evaluate(() => window.fixture.active?.audio.currentTime ?? 0)).toBeGreaterThan(26);
+  await page.locator('.back10').click();
+  await expect.poll(() => page.evaluate(() => window.fixture.active?.audio.currentTime ?? 0)).toBeLessThan(25);
+  await page.locator('.main-play').click();
+  await expect.poll(() => page.evaluate(() => window.fixture.active?.audio.paused)).toBe(true);
+  await page.locator('.main-play').click();
+  await active(page, 'alpha-a1');
+  const download = page.waitForEvent('download');
+  await page.locator('.download').click();
+  expect((await download).suggestedFilename()).toBe('ChatGPT-回答-1.wav');
+  await page.locator('.next').click();
+  await active(page, 'alpha-a2');
+  await expect.poll(() => page.evaluate(() => window.fixture.active?.audio.playbackRate)).toBe(3);
+  expect(await page.evaluate(() => window.fixture.stats.overlap)).toBe(0);
+});
+
+test('MediaSource playback recovers the same bytes after a destructive native pause', async ({ page }) => {
+  await open(page, 'turns=3&mse=1&destructive=1');
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await expand(page);
+  await expect.poll(() => page.evaluate(() => window.fixture.active?.audio.currentTime ?? 0)).toBeGreaterThan(0.4);
+  await page.locator('.main-play').click();
+  await expect.poll(() => page.evaluate(() => window.fixture.active?.audio.hasAttribute('src'))).toBe(false);
+  const saved = await page.getByRole('slider', { name: '播放进度' }).inputValue();
+  await page.locator('.main-play').click();
+  await expect(page.locator('.title small')).toHaveText(/0:0[12]/);
+  expect(Number(saved)).toBeLessThan(1.5);
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1']);
+  expect(await page.evaluate(() => window.fixture.stats.overlap)).toBe(0);
+});
+
+test('continuous mode advances only from native end and waits for a generating answer', async ({ page }) => {
+  await open(page, 'turns=3&seconds=12&generating=1');
+  await expand(page);
+  await page.locator('.mode').click();
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await page.locator('.main-play').click();
+  await expect(page.locator('.main-play')).toHaveAttribute('aria-label', '播放');
+  await page.evaluate(() => window.fixture.finish());
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1']);
+  await page.locator('.main-play').click();
+  await active(page, 'alpha-a2');
+  await page.evaluate(() => window.fixture.finish());
+  await expect(page.locator('.title small')).toHaveText(/正在等待回答/);
+  await page.evaluate(() => window.fixture.generate());
+  await active(page, 'alpha-a3');
+  await page.evaluate(() => window.fixture.finish());
+  await expect(page.locator('.title small')).toHaveText(/当前分支末尾/);
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1', 'alpha-a2', 'alpha-a3']);
+});
+
+test('autoplay rejection keeps the next track ready for a tap', async ({ page }) => {
+  await open(page, 'turns=2&seconds=15');
+  await expand(page);
+  await page.locator('.mode').click();
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await page.evaluate(() => { window.fixture.blockNext(); window.fixture.finish(); });
+  await expect(page.locator('.title small')).toHaveText(/一次点按/);
+  await expect(page.locator('.title strong')).toContainText('2.');
+  await page.locator('.main-play').click();
+  await active(page, 'alpha-a2');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1', 'alpha-a2']);
+});
+
+test('user scroll and text selection suspend follow while audio and paragraph seeks continue', async ({ page }) => {
+  await open(page, 'turns=2&long=1');
+  await expand(page);
+  await page.getByLabel('朗读跟随').selectOption('paragraph');
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await expect(page.locator('.duration')).toHaveText('10:26');
+  await seek(page, 606);
+  await expect.poll(() => page.evaluate(() => window.fixture.scroller.scrollTop)).toBeGreaterThan(2000);
+  await page.evaluate(() => document.querySelector('.thread-scroll-container')?.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -20 })));
+  await page.evaluate(() => { window.fixture.scroll(0); window.fixture.select('alpha-a1', 45); });
+  await expect(page.getByRole('button', { name: '从此处附近朗读' })).toBeVisible();
+  await page.getByRole('button', { name: '从此处附近朗读' }).click();
+  await expect.poll(() => page.evaluate(() => window.fixture.active?.audio.currentTime ?? 0)).toBeLessThan(400);
+  await expect.poll(() => page.evaluate(() => window.fixture.active?.audio.currentTime ?? 0)).toBeGreaterThan(200);
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1']);
+  await page.locator('.return').click();
+  await expect.poll(() => page.evaluate(() => window.fixture.scroller.scrollTop)).toBeGreaterThan(900);
+});
+
+test('verified native history indexes 125 turns and jumps to an unmounted old question', async ({ page }) => {
+  await open(page, 'turns=125&virtual=1&reverse=1&graph=1');
+  await page.locator('.toc-button').click();
+  await expect(page.locator('.scope span')).toHaveText('当前分支 · 125 条问答');
+  await expect(page.locator('.row')).toHaveCount(125);
+  await expect(page.locator('.row-title').filter({ hasText: '不在当前分支' })).toHaveCount(0);
+  await page.locator('.row').filter({ hasText: 'alpha 提问 3 如何' }).locator('.jump').click();
+  await expect(page.locator('.sheet')).not.toBeVisible();
+  await expect.poll(() => page.evaluate(() => {
+    const element = document.querySelector('[data-chatgpt-search-message-ids="alpha-q3"]');
+    return element && element.getBoundingClientRect().top > 0 && element.getBoundingClientRect().top < innerHeight;
+  })).toBe(true);
+});
+
+test('native scrolling fills a paged 50-turn directory and remains explicit about coverage', async ({ page }) => {
+  await open(page, 'turns=50&virtual=1&paged=1&reverse=1');
+  await page.locator('.toc-button').click();
+  await expect(page.locator('.scope span')).toContainText('可能还有历史');
+  const start = await page.locator('.row').count();
+  expect(start).toBeLessThan(50);
+  await page.locator('.scan').click();
+  await expect(page.locator('.row')).toHaveCount(50, { timeout: 15_000 });
+  await expect(page.locator('.scope span')).toContainText('可能还有历史');
+});
+
+test('native menu starts an answer and a delayed old track cannot return after a switch', async ({ page }) => {
+  const received: string[] = [];
+  page.on('request', request => { if (request.url().includes('/synthesize')) received.push(new URL(request.url()).searchParams.get('message_id') ?? ''); });
+  await open(page, 'turns=4&menu=1&delay=1');
+  await chapter(page, 1);
+  await expect(page.locator('.title small')).toContainText('载入原生音频');
+  await chapter(page, 2);
+  await active(page, 'alpha-a2');
+  await expect.poll(() => page.evaluate(() => window.fixture.stats.requests)).toContain('alpha-a1');
+  expect(received).toEqual(['alpha-a2']);
+  expect(await page.evaluate(() => window.fixture.stats.overlap)).toBe(0);
+});
+
+test('native clicks and regeneration stay attached to the active branch only', async ({ page }) => {
+  await open(page, 'turns=4&seconds=20&graph=1');
+  await page.locator('[data-turn-key="alpha-turn1"]').getByRole('button', { name: 'Read aloud' }).click();
+  await active(page, 'alpha-a2');
+  await page.evaluate(() => window.fixture.replaceBranch(1));
+  await expect(page.locator('.title small')).toContainText('分支已变化');
+  await expect.poll(() => page.evaluate(() => window.fixture.active?.audio.paused)).toBe(true);
+  await chapter(page, 2);
+  await active(page, 'alpha-a2-branch');
+  expect(await page.evaluate(() => window.fixture.stats.overlap)).toBe(0);
+});
+
+test('inbox saves text and time marks, batches questions into an unsent draft and survives reload', async ({ page }) => {
+  await open(page, 'turns=5&seconds=40');
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await expand(page);
+  await seek(page, 5);
+  await page.evaluate(() => window.fixture.select('alpha-a1', 1));
+  await page.getByRole('button', { name: '暂存选中文字' }).click();
+  await expect(page.locator('.inbox-button')).toHaveText('暂存 1');
+  await page.locator('.mark').click();
+  await expect(page.locator('.inbox-button')).toHaveText('暂存 2');
+  expect(await page.evaluate(() => window.fixture.active?.audio.paused)).toBe(false);
+  await page.locator('.inbox-button').click();
+  await expect(page.locator('.inbox-card')).toHaveCount(2);
+  await page.locator('.inbox-card').filter({ hasText: '第 2 段' }).locator('textarea').fill('这段能展开吗？');
+  await page.reload();
+  await page.locator('.inbox-button').click();
+  await expect(page.locator('.inbox-card')).toHaveCount(2);
+  await expect(page.locator('.inbox-card').filter({ hasText: '第 2 段' }).locator('textarea')).toHaveValue('这段能展开吗？');
+  await page.getByRole('button', { name: '全选' }).click();
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (value: string) => { window.fixtureCopied = value; } } });
+    (document.querySelector('#prompt-textarea') as HTMLTextAreaElement).value = '现有草稿';
+  });
+  await page.getByRole('button', { name: '复制问题' }).click();
+  expect(await page.evaluate(() => window.fixtureCopied)).toContain('这段能展开吗？');
+  await page.getByRole('button', { name: '填入输入框' }).click();
+  await expect(page.locator('#prompt-textarea')).toHaveValue(/现有草稿[\s\S]*这段能展开吗/);
+  expect(await page.evaluate(() => window.fixture.stats.submitted)).toBe(0);
+  await page.evaluate(() => window.fixture.navigate('beta'));
+  await expect(page.locator('.inbox-button')).toHaveText('暂存');
+  await page.locator('header').first().click();
+  await page.locator('.toc-button').click();
+  await expect(page.locator('.row-title').first()).toContainText('beta');
+  await expect(page.locator('.row-title').filter({ hasText: 'alpha' })).toHaveCount(0);
+});
+
+test('supports narrow and landscape layouts, dark mode, composer focus and browser Back', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await open(page, 'turns=4');
+  await page.evaluate(() => document.documentElement.classList.add('dark'));
+  await expand(page);
+  await expect(page.locator('chatgpt-mobile-reader')).toHaveAttribute('data-dark', '');
+  const geometry = await page.evaluate(() => {
+    const shadow = document.querySelector('chatgpt-mobile-reader')!.shadowRoot!;
+    const bar = shadow.querySelector('.bar')!.getBoundingClientRect();
+    const editor = document.querySelector('#prompt-textarea')!.getBoundingClientRect();
+    const compact = shadow.querySelector('.main-play')!.getBoundingClientRect();
+    return { width: bar.width, bottom: bar.bottom, top: editor.top, tap: compact.width };
+  });
+  expect(geometry.width).toBeLessThanOrEqual(320);
+  expect(geometry.bottom).toBeLessThan(geometry.top);
+  expect(geometry.tap).toBeGreaterThanOrEqual(44);
+  await page.locator('.toc-button').click();
+  await expect(page.locator('.sheet')).toBeVisible();
+  await page.goBack();
+  await expect(page.locator('.sheet')).not.toBeVisible();
+  await expect(page).toHaveURL(/\/c\/alpha/);
+  await page.locator('#prompt-textarea').focus();
+  await expect(page.locator('.bar')).toBeHidden();
+  await page.locator('#prompt-textarea').blur();
+  await expect(page.locator('.bar')).toBeVisible();
+  await page.setViewportSize({ width: 740, height: 360 });
+  await page.locator('.inbox-button').click();
+  await expect(page.locator('.sheet')).toBeVisible();
+  const bounds = await page.locator('.sheet').boundingBox();
+  expect(bounds?.height).toBeLessThanOrEqual(360);
+});

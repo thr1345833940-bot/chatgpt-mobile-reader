@@ -13,7 +13,7 @@ const NATIVE_READ = [
 ].join(',');
 const NATIVE_STOP = [
   '[data-testid="voice-stop-turn-action-button"]', '[data-testid="stop-read-aloud-button"]',
-  'button[aria-label="Stop reading aloud" i]', 'button[aria-label="停止朗读"]',
+  'button[aria-label="Stop reading aloud" i]', 'button[aria-label="Pause read aloud" i]', 'button[aria-label="停止朗读"]',
   'button[aria-label="停止朗讀"]', 'button[aria-label="読み上げを停止"]',
 ].join(',');
 const MORE = 'button[data-testid="more-turn-action-button"],button[data-testid="turn-actions-menu"],button[aria-haspopup="menu"]';
@@ -121,7 +121,7 @@ export class ChatGPTAdapter {
     const checkRoute = () => {
       const id = conversationId();
       if (id === this.current) return;
-      this.oldKeys = this.shellKeys;
+      if (this.shellKeys.size) this.oldKeys = this.shellKeys;
       this.shellKeys = new Set();
       this.current = id;
       this.root = undefined;
@@ -172,7 +172,10 @@ export class ChatGPTAdapter {
 
   private currentRoot(): HTMLElement | undefined {
     if (!this.current) return;
-    const roots = [...document.querySelectorAll<HTMLElement>('.thread-scroll-container')].filter(isVisible);
+    const roots = [...document.querySelectorAll<HTMLElement>('.thread-scroll-container')].filter(root => {
+      const id = root.getAttribute('data-conversation-id');
+      return (!id || id === this.current) && isVisible(root);
+    });
     const explicit = roots.filter(root => root.getAttribute('data-conversation-id') === this.current
       || [...root.querySelectorAll(`[${CONVERSATION}]`)].some(node => node.getAttribute(CONVERSATION) === this.current));
     return explicit.at(-1) ?? roots.at(-1) ?? [...document.querySelectorAll<HTMLElement>('main')].filter(isVisible).at(-1);
@@ -193,23 +196,29 @@ export class ChatGPTAdapter {
     const shells = modern.length ? modern : [...root.querySelectorAll<HTMLElement>(TURN)];
     const busy = Boolean(root.closest('main')?.querySelector(GENERATING) ?? document.querySelector(GENERATING));
     const turns: Turn[] = [];
+    let tail: HTMLElement | undefined;
     for (const shell of shells) {
       if (!isVisible(shell) || shell.parentElement?.closest(TURN)) continue;
       const key = shell.dataset.turnKey || shell.dataset.turnId || shell.dataset.testid;
       if (!key) continue;
-      const conversation = shell.getAttribute('data-conversation-id')
+      const conversation = shell.closest('[data-conversation-id]')?.getAttribute('data-conversation-id')
         ?? shell.querySelector(`[${CONVERSATION}]`)?.getAttribute(CONVERSATION);
       if (conversation ? conversation !== this.current : this.oldKeys.has(key)) continue;
       const user = this.extract(shell, USER, 'user', key);
       const answer = this.extract(shell, BODY, 'assistant', key);
       if (!user && !answer) continue;
       this.shellKeys.add(key);
+      tail = shell;
       turns.push({ key, order: orderFor(shell), user: user && this.compact(user), answer: answer && this.compact(answer) });
       if (user) this.mounted.set(user.id, user);
       if (answer) { this.mounted.set(answer.id, answer); this.answerIds.add(answer.id); }
     }
     const scroll = this.scroller();
-    const newest = Boolean(scroll && scroll.max - scroll.logical <= 4);
+    const viewportTop = scroll?.element === document.scrollingElement ? 0 : scroll?.element.getBoundingClientRect().top ?? 0;
+    const tailOffset = tail ? tail.getBoundingClientRect().bottom - viewportTop : 0;
+    const unmountedBelow = scroll ? scroll.max - scroll.logical + scroll.element.clientHeight - tailOffset : Infinity;
+    // The active answer may be long enough that following its start leaves the viewport far from the end.
+    const newest = Boolean(tail && scroll && (scroll.max - scroll.logical <= 4 || unmountedBelow < 170));
     return { turns, busy, newest };
   }
 

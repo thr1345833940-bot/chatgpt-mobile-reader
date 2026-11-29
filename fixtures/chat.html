@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>会话回归测试夹具</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; font: 16px/1.65 system-ui, sans-serif; }
+  html.dark { color-scheme:dark; background: #191b1a; color: #f8faf9; }
+  header { height: 52px; padding: 10px; border-bottom: 1px solid #ccd5d1; }
+  .thread-scroll-container { position: absolute; inset: 52px 0 92px; overflow-y:auto; overflow-anchor:none; }
+  .thread-scroll-container.reverse { display:flex; flex-direction:column-reverse; }
+  .feed { position: relative; flex: none; margin-inline:auto; max-width: 720px; width:100%; }
+  article { padding: 14px 18px; margin: 0 auto; max-width: 720px; }
+  .virtual article { position: absolute; left: 0; right: 0; }
+  [data-user-message-bubble] { padding: 6px 10px; border-radius: 11px; background: #759a8c30; width: fit-content; margin-left:auto; }
+  .draft { position:fixed; bottom:12px; left:12px; right:12px; margin-inline:auto; max-width: 720px; }
+  #prompt-textarea { width:100%; min-height:54px; font:inherit; padding:8px; border-radius: 14px; border:1px solid #95a79f; }
+  [role="menu"] { position: fixed; top: 50px; right: 8px; padding: 8px; background: Canvas; border: 1px solid #aab8b4; z-index: 100; }
+</style>
+<main>
+  <header>ChatGPT 测试对话</header>
+  <form class="draft" data-testid="composer-background"><textarea id="prompt-textarea" placeholder="询问任何问题"></textarea><button type="submit" data-testid="send-button" hidden>发送</button></form>
+</main>
+<script>
+  const params = new URLSearchParams(location.search);
+  const count = Number(params.get('turns') || 10);
+  const virtual = params.has('virtual');
+  const reverse = params.has('reverse');
+  const long = params.has('long');
+  const menu = params.has('menu');
+  const destructive = params.has('destructive');
+  const older = params.has('paged');
+  const legacy = params.has('legacy');
+  const seconds = Number(params.get('seconds') || 14);
+  const articleHeight = 345;
+  const draft = document.querySelector('form');
+  let conversation = location.pathname.split('/').at(-1);
+  let scroller, feed, active, lastWindow;
+  let loaded = older ? Math.min(count, 15) : count;
+  let generating = params.has('generating') ? count - 1 : -1;
+  let variants = new Map();
+  let blockCount = 0;
+  const stats = { requests: [], plays: [], submitted: 0, overlap: 0 };
+  const allAudio = new Set();
+  draft.onsubmit = event => { event.preventDefault(); stats.submitted++; };
+
+  function pid(chat, index) { return chat + '-q' + (index + 1); }
+  function aid(chat, index) { return chat + '-a' + (index + 1) + (variants.get(index) || ''); }
+  function title(chat, index) { return chat + ' 提问 ' + (index + 1) + ' 如何保持阅读连续性？'; }
+  function waitToBegin(id) {
+    if (params.has('delay') && id.endsWith('-a1')) return new Promise(resolve => setTimeout(resolve, 700));
+    else return Promise.resolve();
+  }
+
+  async function startAudio(id) {
+    const controller = new AbortController();
+    const length = id.endsWith('-a1') && long ? 626 : seconds;
+    const mode = params.has('mse') ? 'webm' : 'wav';
+    await waitToBegin(id);
+    stats.requests.push(id);
+    const request = await fetch('/backend-api/synthesize?' + new URLSearchParams({ message_id: id, seconds: length, format: mode }), { signal: controller.signal });
+    if (!request.ok) return;
+    const audio = new Audio();
+    allAudio.add(audio);
+    audio.dataset.answer = id;
+    let objectUrl;
+    if (mode === 'webm') {
+      const source = new MediaSource();
+      objectUrl = URL.createObjectURL(source);
+      source.addEventListener('sourceopen', async () => {
+        try {
+          const buffer = source.addSourceBuffer('audio/webm; codecs="opus"');
+          buffer.addEventListener('updateend', () => {
+            if (!buffer.buffered.length || source.readyState !== 'open') return;
+            source.duration = buffer.buffered.end(buffer.buffered.length - 1);
+            source.endOfStream();
+          }, { once: true });
+          buffer.appendBuffer(await request.arrayBuffer());
+        } catch {}
+      }, { once: true });
+    } else objectUrl = URL.createObjectURL(await request.blob());
+    audio.src = objectUrl;
+    audio.addEventListener('playing', () => {
+      stats.plays.push(id);
+      if ([...allAudio].filter(media => !media.paused && !media.ended).length > 1) stats.overlap++;
+    });
+    if (destructive) {
+      audio.addEventListener('pause', () => {
+        if (audio.ended) return;
+        controller.abort();
+        audio.removeAttribute('src');
+        audio.load();
+        URL.revokeObjectURL(objectUrl);
+      }, { once: true });
+    }
+    active = { id, audio, controller };
+    if (blockCount > 0) {
+      blockCount--;
+      window.fixtureBlockPlay = true;
+    }
+    await audio.play();
+  }
+  function action(id) { void startAudio(id).catch(() => {}); }
+
+  function renderTurn(chat, index) {
+    const key = chat + '-turn' + index;
+    const author = aid(chat, index);
+    const article = document.createElement('article');
+    if (legacy) {
+      article.dataset.testid = 'conversation-turn-' + index;
+      article.dataset.turnId = key;
+    } else article.dataset.turnKey = key;
+    article.dataset.turnIndex = String(index);
+    const prompt = document.createElement('div');
+    if (legacy) { prompt.dataset.messageAuthorRole = 'user'; prompt.dataset.messageId = pid(chat, index); }
+    else {
+      prompt.dataset.userMessageBubble = '';
+      prompt.dataset.chatgptSearchUnitKey = 'fallback-turn-' + index + ':0:user';
+      prompt.dataset.chatgptSearchMessageIds = pid(chat, index);
+    }
+    prompt.textContent = title(chat, index);
+    const answer = document.createElement('div');
+    if (legacy) { answer.dataset.messageAuthorRole = 'assistant'; answer.dataset.messageId = author; }
+    else {
+      answer.dataset.markdownTextStyle = 'assistant-message';
+      answer.dataset.chatgptSearchUnitKey = 'fallback-turn-' + index + ':1:assistant';
+      answer.dataset.chatgptSearchMessageIds = author;
+    }
+    answer.dataset.chatgptSelectionConversationId = chat;
+    answer.dataset.talvtTurnState = index === generating ? 'generating' : 'complete';
+    const blocks = long && index === 0 ? 110 : 3;
+    for (let n = 0; n < blocks; n++) {
+      const p = document.createElement('p');
+      p.textContent = '第 ' + (n + 1) + ' 段。此处是 ' + author + ' 的回答。保留原生音色，记录选区文字。'
+        + (long && index === 0 ? ' 这里是长内容，包含二零二六年、英文标点与列表说明。'.repeat(3) : '');
+      answer.append(p);
+    }
+
+    const buttons = document.createElement('div');
+    if (index !== generating) {
+      const read = document.createElement('button');
+      if (menu) {
+        read.dataset.testid = 'more-turn-action-button';
+        read.setAttribute('aria-haspopup', 'menu');
+        read.setAttribute('aria-expanded', 'false');
+        read.textContent = '更多';
+        read.onclick = () => {
+          const activeMenu = document.querySelector('[role="menu"]');
+          if (activeMenu) { activeMenu.remove(); read.setAttribute('aria-expanded', 'false'); return; }
+          const dropdown = document.createElement('div');
+          dropdown.role = 'menu';
+          const actionButton = document.createElement('button');
+          actionButton.role = 'menuitem';
+          actionButton.textContent = '朗读';
+          actionButton.onclick = () => { dropdown.remove(); read.setAttribute('aria-expanded', 'false'); action(author); };
+          dropdown.append(actionButton);
+          document.body.append(dropdown);
+          read.setAttribute('aria-expanded', 'true');
+        };
+      } else {
+        read.dataset.testid = 'voice-play-turn-action-button';
+        read.setAttribute('aria-label', 'Read aloud');
+        read.textContent = '原生朗读';
+        read.onclick = () => action(author);
+      }
+      buttons.append(read);
+    }
+    article.append(prompt, answer, buttons);
+    return article;
+  }
+
+  function logical() {
+    return reverse ? scroller.scrollHeight - scroller.clientHeight + scroller.scrollTop : scroller.scrollTop;
+  }
+
+  function renderWindow(force = false) {
+    const minimum = Math.max(0, count - loaded);
+    const first = virtual ? Math.max(minimum, minimum + Math.floor(logical() / articleHeight) - 2) : minimum;
+    const end = virtual ? Math.min(count, first + 11) : count;
+    const key = conversation + ':' + first + ':' + end;
+    if (key === lastWindow && !force) return;
+    lastWindow = key;
+    const turns = [];
+    for (let index = first; index < end; index++) {
+      const turn = renderTurn(conversation, index);
+      if (virtual) { turn.style.top = ((index - minimum) * articleHeight) + 'px'; turn.style.height = articleHeight + 'px'; }
+      turns.push(turn);
+    }
+    feed.replaceChildren(...turns);
+  }
+
+  function thread(chat) {
+    scroller = document.createElement('div');
+    scroller.className = 'thread-scroll-container' + (reverse ? ' reverse' : '');
+    scroller.dataset.conversationId = chat;
+    feed = document.createElement('div');
+    feed.className = 'feed' + (virtual ? ' virtual' : '');
+    if (virtual) feed.style.height = loaded * articleHeight + 'px';
+    scroller.append(feed);
+    document.querySelector('main').prepend(scroller);
+    if (!reverse && virtual) scroller.scrollTop = scroller.scrollHeight;
+    if (generating >= 0) {
+      const stop = document.createElement('button');
+      stop.dataset.testid = 'stop-button';
+      stop.hidden = true;
+      draft.append(stop);
+    }
+    renderWindow(true);
+    scroller.onscroll = () => {
+      if (older && logical() <= 2 && loaded < count) {
+        const before = loaded;
+        loaded = Math.min(count, loaded + 17);
+        feed.style.height = loaded * articleHeight + 'px';
+        if (!reverse) scroller.scrollTop += (loaded - before) * articleHeight;
+      }
+      renderWindow();
+    };
+  }
+
+  function nativeGraph() {
+    const url = '/backend-api/conversation/' + conversation + '?turns=' + count;
+    return fetch(url).then(response => response.json());
+  }
+
+  window.fixture = {
+    stats,
+    get active() { return active; },
+    get scroller() { return scroller; },
+    blockNext() { blockCount++; },
+    graph: nativeGraph,
+    scroll(ratio) {
+      const maximum = scroller.scrollHeight - scroller.clientHeight;
+      scroller.scrollTop = maximum * ratio - (reverse ? maximum : 0);
+    },
+    select(answer, paragraph = 0) {
+      const body = document.querySelector('[data-chatgpt-search-message-ids="' + answer + '"]');
+      const target = body?.querySelectorAll('p')[paragraph];
+      if (!target) return;
+      const range = document.createRange();
+      range.selectNodeContents(target);
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(range);
+    },
+    finish() { if (active) active.audio.currentTime = active.audio.duration - 0.045; },
+    generate() {
+      generating = -1;
+      draft.querySelector('[data-testid="stop-button"]')?.remove();
+      renderWindow(true);
+    },
+    replaceBranch(index) {
+      for (let turn = index; turn < count; turn++) variants.set(turn, '-branch');
+      renderWindow(true);
+    },
+    navigate(chat) {
+      const previous = scroller;
+      history.pushState({}, '', '/c/' + chat + location.search);
+      conversation = chat;
+      variants = new Map();
+      setTimeout(() => { thread(chat); setTimeout(() => previous.remove(), 350); }, 120);
+    }
+  };
+  thread(conversation);
+  if (params.has('graph')) void nativeGraph();
+</script>
+</html>
