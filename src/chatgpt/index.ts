@@ -142,7 +142,6 @@ export class ConversationIndex {
   revision = 0;
   rows: Row[] = [];
   complete = false;
-  newest = false;
   busy = false;
 
   reset(): void {
@@ -152,7 +151,7 @@ export class ConversationIndex {
     this.lastConfirmed = undefined;
     this.revision = 0;
     this.rows = [];
-    this.complete = this.newest = this.busy = false;
+    this.complete = this.busy = false;
   }
 
   offer(branch: BranchMessage[]): void {
@@ -162,7 +161,6 @@ export class ConversationIndex {
 
   update(turns: Turn[], busy: boolean, newest: boolean): void {
     this.busy = busy;
-    this.newest = newest;
     const visible = turns.flatMap(turn => [turn.user, turn.answer].filter((item): item is Message => Boolean(item)));
     const ids = new Set(visible.map(message => message.id));
     const ordered = turns.every((turn, index) => turn.order !== undefined

@@ -90,7 +90,7 @@ export class AudioEngine {
     };
     this.session = session;
     this.update('loading');
-    session.tick = window.setInterval(() => this.check(session), 1100);
+    this.monitor(session);
   }
 
   attach(media: NativeMedia): boolean {
@@ -109,7 +109,8 @@ export class AudioEngine {
     this.tune(media.audio);
     if (session.target) this.muteForSeek(session);
     this.watch(session, media.audio);
-    if (session.wanted) this.update('loading');
+    this.monitor(session);
+    this.update(session.wanted ? 'loading' : undefined);
     return session.wanted;
   }
 
@@ -143,6 +144,7 @@ export class AudioEngine {
     const session = this.session;
     if (!session || session.wanted && (this.phase === 'playing' || this.phase === 'loading' || this.phase === 'buffering')) return;
     session.wanted = true;
+    this.monitor(session);
     session.progressedAt = performance.now();
     if (session.building) { this.update('loading'); return; }
     const audio = session.audio;
@@ -175,6 +177,7 @@ export class AudioEngine {
     session.awaitingCopy = false;
     session.building = true;
     session.wanted = true;
+    this.monitor(session);
     session.target ??= { seconds: session.position };
     session.progressedAt = performance.now();
     this.tune(audio);
@@ -397,11 +400,19 @@ export class AudioEngine {
     this.restoreMute(session);
   }
 
+  private monitor(session: Session): void {
+    session.tick ??= window.setInterval(() => this.check(session), 1100);
+  }
+
   private check(session: Session): void {
-    if (this.session !== session) return;
-    if (!session.wanted || session.building) {
-      // Capture can finish while the player is paused.
-      if (this.phase === 'paused' || this.phase === 'ended') this.update();
+    if (this.session !== session || session.building) return;
+    if (!session.wanted) {
+      if (session.native?.capture.completion !== 'pending') {
+        clearInterval(session.tick);
+        session.tick = undefined;
+      }
+      // Capture can finish while the player is paused or waiting for a tap.
+      this.update();
       return;
     }
     if (session.awaitingCopy) {

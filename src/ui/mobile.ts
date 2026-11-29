@@ -337,7 +337,7 @@ export class MobileUI {
     this.read<HTMLButtonElement>('.download').disabled = !state.download;
     this.read<HTMLButtonElement>('.retry').hidden = !view.canRetry;
     text(this.read('.retry'), state.phase === 'blocked' ? '点按继续' : state.phase === 'ended' ? '查找并继续' : '原位置重试');
-    text(this.read('.status', this.expanded), view.status);
+    text(this.read('.status', this.expanded), view.status.length > 18 ? view.status : '');
     const range = this.read<HTMLInputElement>('.seek');
     if (!this.dragging) {
       range.max = String(state.seekEnd);

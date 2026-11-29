@@ -19,6 +19,7 @@ declare global {
     fixture: Fixture;
     fixtureBlockPlay?: boolean;
     fixtureCopied?: string;
+    fixtureSpeech?: { step(): void; aborted: boolean; count: number };
   }
 }
 
@@ -34,8 +35,8 @@ const permissionsFixture = `
   };
 `;
 
-async function open(page: Page, query = '', id = 'alpha'): Promise<void> {
-  await page.addInitScript({ content: '(function(){' + permissionsFixture + '\n' + script + '\n})()' });
+async function open(page: Page, query = '', id = 'alpha', before = ''): Promise<void> {
+  await page.addInitScript({ content: '(function(){' + permissionsFixture + before + '\n' + script + '\n})()' });
   await page.goto('/c/' + id + (query ? '?' + query : ''));
   await expect(page.locator('.toc-button')).toBeVisible();
 }
@@ -78,7 +79,12 @@ test('legacy 10-turn chat plays native media, seeks, retains 3× and downloads t
   await active(page, 'alpha-a1');
   const download = page.waitForEvent('download');
   await page.locator('.download').click();
-  expect((await download).suggestedFilename()).toBe('ChatGPT-回答-1.wav');
+  const saved = await download;
+  expect(saved.suggestedFilename()).toBe('ChatGPT-回答-1.wav');
+  const localFile = await saved.path();
+  expect(localFile).not.toBeNull();
+  const original = await page.request.get('/backend-api/synthesize?seconds=80');
+  expect((await readFile(localFile!)).equals(await original.body())).toBe(true);
   await page.locator('.next').click();
   await active(page, 'alpha-a2');
   await expect.poll(() => page.evaluate(() => window.fixture.active?.audio.playbackRate)).toBe(3);
@@ -273,4 +279,174 @@ test('supports narrow and landscape layouts, dark mode, composer focus and brows
   await expect(page.locator('.sheet')).toBeVisible();
   const bounds = await page.locator('.sheet').boundingBox();
   expect(bounds?.height).toBeLessThanOrEqual(360);
+});
+
+
+const streamedFetch = `
+  const originalFetch = window.fetch;
+  window.fetch = function (input, init) {
+    if (!String(input).startsWith('/backend-api/synthesize')) return originalFetch.call(this, input, init);
+    if (window.fixtureSpeech) {
+      window.fixtureSpeech.count++;
+      throw new Error('Fixture expected the original speech request only');
+    }
+    const bytes = new Uint8Array(44 + 8000 * 2 * 8);
+    const asText = (offset, text) => bytes.set(new TextEncoder().encode(text), offset);
+    const header = new DataView(bytes.buffer);
+    asText(0, 'RIFF');
+    header.setUint32(4, bytes.length - 8, true);
+    asText(8, 'WAVEfmt ');
+    header.setUint32(16, 16, true);
+    header.setUint16(20, 1, true);
+    header.setUint16(22, 1, true);
+    header.setUint32(24, 8000, true);
+    header.setUint32(28, 16000, true);
+    header.setUint16(32, 2, true);
+    header.setUint16(34, 16, true);
+    asText(36, 'data');
+    header.setUint32(40, bytes.length - 44, true);
+    let stream, part = 0;
+    const response = new Response(new ReadableStream({ start: controller => { stream = controller; } }),
+      { headers: { 'Content-Length': String(bytes.length), 'Content-Type': 'audio/wav' } });
+    window.fixtureSpeech = { count: 1, aborted: false, step: () => {
+      const start = Math.floor(bytes.length * part / 3);
+      const end = Math.floor(bytes.length * (++part) / 3);
+      stream.enqueue(bytes.slice(start, end));
+      if (part === 3) stream.close();
+    } };
+    init.signal.addEventListener('abort', () => {
+      window.fixtureSpeech.aborted = true;
+      if (part < 3) stream.error(new DOMException('Native request aborted', 'AbortError'));
+    });
+    return Promise.resolve(response);
+  };
+`;
+
+test('a progressing native response lasts beyond a minute without cancellation or redundant requests', async ({ page }) => {
+  await page.clock.install();
+  await open(page, 'turns=3', 'alpha', streamedFetch);
+  await chapter(page, 1);
+  await expect.poll(() => page.evaluate(() => Boolean(window.fixtureSpeech))).toBe(true);
+  await page.evaluate(() => window.fixtureSpeech?.step());
+  await page.clock.fastForward(59_000);
+  await page.evaluate(() => window.fixtureSpeech?.step());
+  await page.clock.fastForward(59_000);
+  expect(await page.evaluate(() => window.fixtureSpeech?.aborted)).toBe(false);
+  await page.evaluate(() => window.fixtureSpeech?.step());
+  await active(page, 'alpha-a1');
+  await expand(page);
+  await expect(page.locator('.download')).toBeEnabled();
+  await expect(page.locator('.duration')).toHaveText('0:08');
+  expect(await page.evaluate(() => window.fixtureSpeech?.count)).toBe(1);
+});
+
+test('the retention idle deadline releases the copy while leaving the native response playable', async ({ page }) => {
+  await page.clock.install();
+  await open(page, 'turns=3', 'alpha', streamedFetch);
+  await chapter(page, 1);
+  await expect.poll(() => page.evaluate(() => Boolean(window.fixtureSpeech))).toBe(true);
+  await page.clock.fastForward(61_000);
+  expect(await page.evaluate(() => window.fixtureSpeech?.aborted)).toBe(false);
+  await page.evaluate(() => {
+    window.fixtureSpeech?.step();
+    window.fixtureSpeech?.step();
+    window.fixtureSpeech?.step();
+  });
+  await active(page, 'alpha-a1');
+  expect(await page.evaluate(() => window.fixtureSpeech?.count)).toBe(1);
+});
+
+const brokenCopy = `
+  const originalFetch = window.fetch;
+  window.fetch = async function (input, init) {
+    const response = await originalFetch.call(this, input, init);
+    if (String(input).includes('message_id=alpha-a1')) {
+      response.clone = () => new Response('partial', { headers: { 'Content-Length': '100', 'Content-Type': 'audio/wav' } });
+    }
+    return response;
+  };
+`;
+
+test('a short transport never advances silently and retries the native request only once', async ({ page }) => {
+  await open(page, 'turns=3&seconds=5', 'alpha', brokenCopy);
+  await expand(page);
+  await page.locator('.mode').click();
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await page.evaluate(() => window.fixture.finish());
+  await expect.poll(() => page.evaluate(() => window.fixture.stats.requests.length)).toBe(2);
+  await expect(page.locator('.retry')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('.title small')).toHaveText(/可能提前结束|未能定位到保存位置/);
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1', 'alpha-a1']);
+  await page.locator('.next').click();
+  await active(page, 'alpha-a2');
+});
+
+test('buffers without advancing, then rebuilds after an unexpected native source loss', async ({ page }) => {
+  await open(page, 'turns=3&seconds=45&destructive=1');
+  await expand(page);
+  await page.locator('.mode').click();
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await seek(page, 14);
+  await page.evaluate(() => {
+    window.fixture.active?.audio.dispatchEvent(new Event('waiting'));
+    window.fixture.active?.audio.pause();
+  });
+  await expect.poll(async () => {
+    const content = await page.locator('.position').textContent();
+    return Number(content?.split(':').at(-1) ?? 0);
+  }).toBeGreaterThanOrEqual(15);
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1']);
+  expect(await page.evaluate(() => window.fixture.stats.overlap)).toBe(0);
+  await page.locator('.next').click();
+  await active(page, 'alpha-a2');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1', 'alpha-a2']);
+});
+
+test('inbox returns to the quote, supports selection deletion and appends to contenteditable drafts', async ({ page }) => {
+  await open(page, 'turns=5');
+  await page.evaluate(() => {
+    const textarea = document.querySelector('#prompt-textarea')!;
+    const editor = document.createElement('div');
+    editor.id = 'prompt-textarea';
+    editor.contentEditable = 'true';
+    editor.textContent = '已有的正文';
+    textarea.replaceWith(editor);
+    window.fixture.select('alpha-a1', 0);
+  });
+  await page.getByRole('button', { name: '暂存选中文字' }).click();
+  await page.evaluate(() => window.fixture.scroll(1));
+  await page.locator('.inbox-button').click();
+  await page.getByRole('button', { name: '返回原文' }).click();
+  await expect.poll(() => page.evaluate(() => window.fixture.scroller.scrollTop)).toBeLessThan(180);
+  await page.locator('.inbox-button').click();
+  await page.getByRole('button', { name: '全选' }).click();
+  await page.getByRole('button', { name: '填入输入框' }).click();
+  await expect(page.locator('#prompt-textarea')).toHaveText(/已有的正文[^]*第 1 段/);
+  await page.locator('#prompt-textarea').blur();
+  await page.locator('.inbox-button').click();
+  await page.getByRole('button', { name: '删除所选' }).click();
+  await expect(page.locator('.inbox-card')).toHaveCount(0);
+  expect(await page.evaluate(() => window.fixture.stats.submitted)).toBe(0);
+});
+
+
+test('continuous playback preserves a virtual next track while the reader browses elsewhere', async ({ page }) => {
+  await open(page, 'turns=125&virtual=1&reverse=1&graph=1&seconds=25');
+  await expand(page);
+  await page.locator('.mode').click();
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await page.evaluate(() => {
+    window.fixture.scroller.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 40 }));
+    window.fixture.scroll(1);
+  });
+  await expect(page.locator('[data-chatgpt-search-message-ids="alpha-a2"]')).toHaveCount(0);
+  await page.evaluate(() => window.fixture.finish());
+  await expect(page.locator('.title small')).toContainText('下一条尚未挂载');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1']);
+  await page.locator('.retry').click();
+  await active(page, 'alpha-a2');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1', 'alpha-a2']);
 });

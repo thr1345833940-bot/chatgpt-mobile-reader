@@ -176,7 +176,6 @@ SOFTWARE.
     revision = 0;
     rows = [];
     complete = false;
-    newest = false;
     busy = false;
     reset() {
       this.observed.clear();
@@ -185,7 +184,7 @@ SOFTWARE.
       this.lastConfirmed = void 0;
       this.revision = 0;
       this.rows = [];
-      this.complete = this.newest = this.busy = false;
+      this.complete = this.busy = false;
     }
     offer(branch) {
       this.branch = branch;
@@ -193,7 +192,6 @@ SOFTWARE.
     }
     update(turns, busy, newest) {
       this.busy = busy;
-      this.newest = newest;
       const visible = turns.flatMap((turn) => [turn.user, turn.answer].filter((item) => Boolean(item)));
       const ids = new Set(visible.map((message) => message.id));
       const ordered = turns.every((turn, index) => turn.order !== void 0 && (index === 0 || turn.order > turns[index - 1].order));
@@ -408,6 +406,12 @@ SOFTWARE.
         if (media) void result.catch((error) => capture.hooks.rejected(media.capture.ticket, media.audio, error));
         return result;
       };
+      document.addEventListener("play", (event) => {
+        const audio = event.target;
+        if (!(audio instanceof HTMLAudioElement) || this.resolving.has(audio)) return;
+        const media = this.resolve(audio);
+        if (media && (!this.hooks.isCurrent(media.capture.ticket) || !this.hooks.attach(media))) audio.pause();
+      }, true);
     }
     activity(ticket) {
       return Math.max(0, ...[...this.transfers].filter((transfer) => transfer.ticket === ticket).map((transfer) => transfer.activity));
@@ -517,15 +521,14 @@ SOFTWARE.
       if (!isMediaSource && !tagged && (!blob || !audioType(blob.type))) return;
       const now = performance.now();
       const candidates = tagged ? [tagged] : [...this.transfers].filter((transfer) => !transfer.claimed && (!transfer.cancelled || transfer.prefix.length > 0) && now - transfer.activity < IDLE_LIMIT);
+      if (!isMediaSource && !candidates.length) return;
       const source = { candidates, transfer: tagged, streaming: isMediaSource, verifiedFile: Boolean(tagged && blob?.size) };
-      if (blob && blob.size <= AUDIO_LIMIT && blob.size > 0) {
-        source.blob = blob;
-        if (!tagged && candidates.length > 1) {
-          void blob.slice(0, PREFIX_LENGTH).arrayBuffer().then((bytes) => {
-            source.prefix = new Uint8Array(bytes);
-          }).catch(() => {
-          });
-        }
+      if (tagged && blob?.size && blob.size <= AUDIO_LIMIT && !tagged.cancelled) source.blob = blob;
+      if (!tagged && blob && candidates.length > 1) {
+        void blob.slice(0, PREFIX_LENGTH).arrayBuffer().then((bytes) => {
+          source.prefix = new Uint8Array(bytes);
+        }).catch(() => {
+        });
       }
       if (isMediaSource) this.mediaSources.set(object, source);
       this.objects.set(url, source);
@@ -811,7 +814,7 @@ SOFTWARE.
       };
       this.session = session;
       this.update("loading");
-      session.tick = window.setInterval(() => this.check(session), 1100);
+      this.monitor(session);
     }
     attach(media) {
       const session = this.session;
@@ -829,7 +832,8 @@ SOFTWARE.
       this.tune(media.audio);
       if (session.target) this.muteForSeek(session);
       this.watch(session, media.audio);
-      if (session.wanted) this.update("loading");
+      this.monitor(session);
+      this.update(session.wanted ? "loading" : void 0);
       return session.wanted;
     }
     rejected(ticket, media, error) {
@@ -859,6 +863,7 @@ SOFTWARE.
       const session = this.session;
       if (!session || session.wanted && (this.phase === "playing" || this.phase === "loading" || this.phase === "buffering")) return;
       session.wanted = true;
+      this.monitor(session);
       session.progressedAt = performance.now();
       if (session.building) {
         this.update("loading");
@@ -893,6 +898,7 @@ SOFTWARE.
       session.awaitingCopy = false;
       session.building = true;
       session.wanted = true;
+      this.monitor(session);
       session.target ??= { seconds: session.position };
       session.progressedAt = performance.now();
       this.tune(audio);
@@ -1103,10 +1109,17 @@ SOFTWARE.
       session.progressedAt = performance.now();
       this.restoreMute(session);
     }
+    monitor(session) {
+      session.tick ??= window.setInterval(() => this.check(session), 1100);
+    }
     check(session) {
-      if (this.session !== session) return;
-      if (!session.wanted || session.building) {
-        if (this.phase === "paused" || this.phase === "ended") this.update();
+      if (this.session !== session || session.building) return;
+      if (!session.wanted) {
+        if (session.native?.capture.completion !== "pending") {
+          clearInterval(session.tick);
+          session.tick = void 0;
+        }
+        this.update();
         return;
       }
       if (session.awaitingCopy) {
@@ -2445,7 +2458,7 @@ ${text2}` : text2;
       this.read(".download").disabled = !state.download;
       this.read(".retry").hidden = !view.canRetry;
       text(this.read(".retry"), state.phase === "blocked" ? "点按继续" : state.phase === "ended" ? "查找并继续" : "原位置重试");
-      text(this.read(".status", this.expanded), view.status);
+      text(this.read(".status", this.expanded), view.status.length > 18 ? view.status : "");
       const range = this.read(".seek");
       if (!this.dragging) {
         range.max = String(state.seekEnd);

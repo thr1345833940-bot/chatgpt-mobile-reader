@@ -30,3 +30,5 @@
 先用本地最小浏览器夹具验证原生按钮触发、播放结束推进、同一响应留存与虚拟窗口历史边界。Android SDK 的 ADB 当前未发现连接设备。桌面 Firefox 和触屏视口测试不包含 Android 音频焦点、进程回收及锁屏行为。
 
 [Tampermonkey 页面上下文](https://www.tampermonkey.net/documentation.php#meta:sandbox) · [浏览器自动播放行为](https://developer.mozilla.org/en-US/docs/Web/Media/Guides/Autoplay)
+
+最终浏览器验证覆盖原生触发、分块流、MSE 暂停恢复、消息分支、远距虚拟滚动和自动播放拒绝。125 轮用例由已发生的网页响应提供完整父链，50 轮用例仅依赖原生滚动加载。对齐功能采用加权估算。环境和结果见 [测试报告](TEST_REPORT.md)。

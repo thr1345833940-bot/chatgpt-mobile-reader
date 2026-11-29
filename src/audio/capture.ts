@@ -202,6 +202,12 @@ export class NativeAudioCapture {
       if (media) void result.catch(error => capture.hooks.rejected(media!.capture.ticket, media!.audio, error));
       return result;
     };
+    document.addEventListener('play', event => {
+      const audio = event.target;
+      if (!(audio instanceof HTMLAudioElement) || this.resolving.has(audio)) return;
+      const media = this.resolve(audio);
+      if (media && (!this.hooks.isCurrent(media.capture.ticket) || !this.hooks.attach(media))) audio.pause();
+    }, true);
   }
 
   activity(ticket: Ticket): number {
@@ -312,12 +318,11 @@ export class NativeAudioCapture {
     const now = performance.now();
     const candidates = tagged ? [tagged] : [...this.transfers].filter(transfer =>
       !transfer.claimed && (!transfer.cancelled || transfer.prefix.length > 0) && now - transfer.activity < IDLE_LIMIT);
+    if (!isMediaSource && !candidates.length) return;
     const source: ObjectSource = { candidates, transfer: tagged, streaming: isMediaSource, verifiedFile: Boolean(tagged && blob?.size) };
-    if (blob && blob.size <= AUDIO_LIMIT && blob.size > 0) {
-      source.blob = blob;
-      if (!tagged && candidates.length > 1) {
-        void blob.slice(0, PREFIX_LENGTH).arrayBuffer().then(bytes => { source.prefix = new Uint8Array(bytes); }).catch(() => {});
-      }
+    if (tagged && blob?.size && blob.size <= AUDIO_LIMIT && !tagged.cancelled) source.blob = blob;
+    if (!tagged && blob && candidates.length > 1) {
+      void blob.slice(0, PREFIX_LENGTH).arrayBuffer().then(bytes => { source.prefix = new Uint8Array(bytes); }).catch(() => {});
     }
     if (isMediaSource) this.mediaSources.set(object, source);
     this.objects.set(url, source);
