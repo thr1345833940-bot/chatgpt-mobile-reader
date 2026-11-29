@@ -487,3 +487,89 @@ test.describe('localized interface', () => {
     await expect(host).toHaveAttribute('lang', 'ja');
   });
 });
+
+test('interface text shrinks while tap targets and the original page retain their size', async ({ page }) => {
+  await open(page, 'turns=3');
+  await expand(page);
+  const getSize = (selector: string) => page.locator(selector).evaluate(node => Number.parseFloat(getComputedStyle(node).fontSize));
+  const pageSize = await getSize('main header');
+  const titleSize = await getSize('.title strong');
+  await page.getByLabel('界面字号').selectOption('80');
+  await expect.poll(() => getSize('.title strong')).toBeLessThan(titleSize);
+  expect(await getSize('main header')).toBe(pageSize);
+  expect((await page.locator('.main-play').boundingBox())?.height).toBeGreaterThanOrEqual(44);
+  await page.reload();
+  await expand(page);
+  await expect(page.getByLabel('界面字号')).toHaveValue('80');
+  await expect.poll(() => getSize('.title strong')).toBeCloseTo(titleSize * 0.8, 1);
+});
+
+async function setSleepTimer(page: Page, mode: 'immediate' | 'finish', minutes = 30): Promise<void> {
+  await expand(page);
+  const details = page.locator('.sleep-timer');
+  if ((await details.getAttribute('open')) === null) await details.locator('summary').click();
+  await page.getByLabel('分钟数').fill(String(minutes));
+  await page.getByLabel('到点后').selectOption(mode);
+  await page.getByRole('button', { name: '开始定时' }).click();
+  await expect(page.locator('.timer-summary')).toContainText('定时剩余');
+}
+
+test('an immediate sleep timer pauses at the saved position and allows manual resume', async ({ page }) => {
+  await page.clock.install();
+  await open(page, 'turns=3&seconds=75');
+  await expand(page);
+  await page.locator('.mode').click();
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await seek(page, 16);
+  await setSleepTimer(page, 'immediate');
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.setSystemTime(now + 30 * 60_000);
+  await expect(page.locator('.timer-summary')).toHaveText('定时已停止播放');
+  const position = await page.evaluate(() => window.fixture.active?.audio.currentTime ?? 0);
+  expect(position).toBeGreaterThanOrEqual(16);
+  await expect.poll(() => page.evaluate(() => window.fixture.active?.audio.paused)).toBe(true);
+  await page.locator('.main-play').click();
+  await active(page, 'alpha-a1');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1']);
+});
+
+test('finish mode continues the reply playing at expiry and blocks the next reply', async ({ page }) => {
+  await page.clock.install();
+  await open(page, 'turns=4&seconds=60');
+  await expand(page);
+  await page.locator('.mode').click();
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await setSleepTimer(page, 'finish');
+  await page.evaluate(() => window.fixture.finish());
+  await active(page, 'alpha-a2');
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.setSystemTime(now + 30 * 60_000);
+  await expect(page.locator('.timer-summary')).toContainText('正在播完当前回复');
+  expect(await page.evaluate(() => window.fixture.active?.audio.paused)).toBe(false);
+  await page.evaluate(() => window.fixture.finish());
+  await expect(page.locator('.timer-summary')).toHaveText('定时已停止播放');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1', 'alpha-a2']);
+  await page.locator('.next').click();
+  await active(page, 'alpha-a3');
+});
+
+test('sleep timer cancellation and invalid minutes leave continuous playback available', async ({ page }) => {
+  await page.clock.install();
+  await open(page, 'turns=3&seconds=60');
+  await expand(page);
+  await page.locator('.mode').click();
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await setSleepTimer(page, 'immediate', 1);
+  await page.getByRole('button', { name: '取消定时' }).click();
+  await page.getByLabel('分钟数').fill('0');
+  await page.getByRole('button', { name: '开始定时' }).click();
+  await expect(page.locator('.timer-error')).toHaveText('请输入 1 到 720 的整数。');
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.setSystemTime(now + 60_000);
+  await page.evaluate(() => window.fixture.finish());
+  await active(page, 'alpha-a2');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1', 'alpha-a2']);
+});

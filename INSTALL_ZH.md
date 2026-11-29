@@ -3,16 +3,16 @@
 ## Firefox Android 安装
 
 1. 在 Firefox 的扩展管理中安装 Tampermonkey。 [Firefox Android 的 Tampermonkey](https://addons.mozilla.org/zh-CN/android/addon/tampermonkey/)
-2. 把 [chatgpt-mobile-reader.user.js](dist/chatgpt-mobile-reader.user.js) 保存到手机。也可从 [GitHub 预发行版](https://github.com/thr1345833940-bot/chatgpt-mobile-reader/releases/tag/v0.2.0) 下载。
-3. 在 Tampermonkey 控制台打开安装文件或选择「添加新脚本」。Firefox 若把文件显示为普通文本，在编辑器中粘贴整个文件，连同开头的 UserScript 元数据，然后保存。脚本名称应显示为 **ChatGPT Mobile Reader**，版本为 **0.2.0**。
+2. 把 [chatgpt-mobile-reader.user.js](dist/chatgpt-mobile-reader.user.js) 保存到手机。也可从 [GitHub 预发行版](https://github.com/thr1345833940-bot/chatgpt-mobile-reader/releases/tag/v0.3.0) 下载。
+3. 在 Tampermonkey 控制台打开安装文件或选择「添加新脚本」。Firefox 若把文件显示为普通文本，在编辑器中粘贴整个文件，连同开头的 UserScript 元数据，然后保存。脚本名称应显示为 **ChatGPT Mobile Reader**，版本为 **0.3.0**。
 4. 如果已启用 ChatGPT Audio Controls & Read Aloud 或其他会接管原生朗读的脚本和扩展，在它们的控制面板暂时关闭音频接管。两套接管同时生效会竞争同一媒体。
 5. 在 Firefox 打开 `chatgpt.com` 并刷新现有对话页。已保存的普通对话和项目中的对话均按网页的对话 ID 识别。打开一条已有回答的对话，底部阅读器出现在输入框上方。
 
 升级时将新版完整脚本粘贴到原脚本条目中并保存，再刷新对话页。保留原有浏览器站点数据即可延续暂存和设置。
 
-## 界面语言
+## 界面语言与字号
 
-展开播放器，在语言菜单选择跟随浏览器、简体中文、繁體中文、English 或日本語。界面会立即切换，语言偏好保存在当前浏览器。
+展开播放器，在语言菜单选择跟随浏览器、简体中文、繁體中文、English 或日本語。界面会立即切换，语言偏好保存在当前浏览器。字号可选 80%、90%、100%、110%、120% 或 130%，应用到阅读器界面。
 
 ## 朗读
 
@@ -22,6 +22,14 @@
 - 如果出现「浏览器需要一次点按」，使用播放键或「点按继续」。出现异常时可选「原位置重试」或「下一条」。
 - 点击「下载音频」获取当前留存的原格式音频。按钮启用时表示本轮已有可用音频。
 - 系统媒体控制可用时，浏览器可能将播放、暂停、上下条和时间跳转显示在锁屏、通知栏或耳机上。系统兼容情况见真机清单。
+
+## 睡眠定时
+
+展开播放器，打开「睡眠定时」。默认 30 分钟，可输入 1～720 分钟的整数。选择「立即暂停」或「播完当前回复后停止」，再点「开始定时」。
+
+- **立即暂停**在到点时暂停并保留进度。
+- **播完当前回复后停止**在到点时继续播放正在收听的那条回复，播完后结束连续朗读。
+- 可随时取消。关闭或重新加载页面会结束当次计时，已使用的分钟数和停止方式会保留。浏览器若挂起网页，定时动作会在网页恢复执行时处理。
 
 ## 目录与跟随
 

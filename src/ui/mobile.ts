@@ -1,8 +1,9 @@
+import { MAX_SLEEP_MINUTES, validSleepMinutes, type SleepMode, type SleepView } from '../audio/sleep.ts';
 import { isLocale, languageNames, translator, type LanguagePreference, type Locale, type MessageKey, type Translate } from '../i18n/index.ts';
 import type { Playback } from '../audio/engine.ts';
 import type { Row } from '../chatgpt/index.ts';
 import { timeLabel } from '../reading/inbox.ts';
-import { RATES, type InboxItem, type Settings } from '../reading/storage.ts';
+import { FONT_SCALES, RATES, type InboxItem, type Settings } from '../reading/storage.ts';
 import styles from './reader.css';
 
 const HISTORY_PANEL = '__chatgptMobileReaderPanel';
@@ -17,6 +18,9 @@ interface Actions {
   follow(mode: Settings['follow']): void;
   debug(on: boolean): void;
   language(preference: LanguagePreference): void;
+  fontScale(scale: Settings['fontScale']): void;
+  startSleep(minutes: number, mode: SleepMode): void;
+  cancelSleep(): void;
   returnTo(): void;
   retry(): void;
   download(): void;
@@ -39,6 +43,7 @@ export interface View {
   state: Playback;
   settings: Settings;
   locale: Locale;
+  sleep: SleepView;
   status: string;
   canRetry: boolean;
   canReturn: boolean;
@@ -246,7 +251,15 @@ export class MobileUI {
     language.addEventListener('change', () => this.actions.language(isLocale(language.value) ? language.value : 'auto'));
     const languageOption = element('label', 'language-option');
     languageOption.append(element('span', 'language-label'), language);
-    options.append(rate, mode, follow, languageOption);
+    const font = element('select', 'font-scale');
+    for (const scale of FONT_SCALES) selectOption(font, `${scale}%`, String(scale));
+    font.addEventListener('change', () => {
+      const scale = FONT_SCALES.find(value => String(value) === font.value);
+      if (scale !== undefined) this.actions.fontScale(scale);
+    });
+    const fontOption = element('label', 'font-option');
+    fontOption.append(element('span', 'font-label'), font);
+    options.append(rate, mode, follow, languageOption, fontOption);
 
     const secondary = this.read('.secondary');
     const debug = document.createElement('label');
@@ -263,6 +276,8 @@ export class MobileUI {
       button(this.t('retry'), this.actions.retry, 'retry'),
       debug,
     );
+
+    this.expanded.append(this.makeSleepControls());
 
     this.closeButton = button('', () => this.close(), 'plain');
     this.read('.sheet-head').append(this.closeButton);
@@ -283,13 +298,68 @@ export class MobileUI {
     document.body.append(this.host);
   }
 
+  private makeSleepControls(): HTMLDetailsElement {
+    const details = element('details', 'sleep-timer');
+    const summary = element('summary');
+    summary.append(element('span', 'timer-label'), element('small', 'timer-summary'));
+    details.append(summary);
+
+    const form = element('form', 'timer-form');
+    form.noValidate = true;
+    const minutes = element('input', 'timer-minutes');
+    minutes.type = 'number';
+    minutes.inputMode = 'numeric';
+    minutes.min = '1';
+    minutes.max = String(MAX_SLEEP_MINUTES);
+    minutes.step = '1';
+    const duration = element('label', 'timer-duration');
+    duration.append(element('span', 'timer-minutes-label'), minutes);
+
+    const mode = element('select', 'timer-mode');
+    selectOption(mode, '', 'immediate');
+    selectOption(mode, '', 'finish');
+    const behavior = element('label', 'timer-behavior');
+    behavior.append(element('span', 'timer-mode-label'), mode);
+
+    const start = element('button', 'timer-start primary');
+    start.type = 'submit';
+    const cancel = button('', () => this.actions.cancelSleep(), 'timer-cancel');
+    const error = element('span', 'timer-error');
+    error.setAttribute('role', 'alert');
+    form.append(duration, behavior, start, cancel, error);
+    minutes.addEventListener('input', () => text(error, ''));
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const value = minutes.valueAsNumber;
+      if (!validSleepMinutes(value)) {
+        text(error, this.t('timerInvalid'));
+        minutes.focus();
+        return;
+      }
+      text(error, '');
+      this.actions.startSleep(value, mode.value === 'finish' ? 'finish' : 'immediate');
+    });
+    details.append(form);
+    return details;
+  }
+
+  private sleepStatus(sleep: SleepView): string {
+    if (sleep.kind === 'countdown') return this.t('timerRemaining', { time: timeLabel(sleep.seconds) });
+    if (sleep.kind === 'finishing') return this.t('timerFinishing');
+    if (sleep.kind === 'stopped') return this.t('timerStopped');
+    return '';
+  }
+
   private localize(): void {
     this.host.lang = this.locale;
     const labels: Record<string, MessageKey> = {
       '.toc-button': 'toc', '.previous': 'previous', '.next': 'next',
       '.back10': 'backTen', '.ahead10': 'forwardTen', '.mark': 'mark',
       '.download': 'download', '.debug-label': 'debug', '.save-selection': 'saveSelection',
-      '.language-label': 'language',
+      '.language-label': 'language', '.font-label': 'fontScale',
+      '.timer-label': 'sleepTimer', '.timer-minutes-label': 'timerMinutes', '.timer-mode-label': 'timerMode',
+      '.timer-mode [value="immediate"]': 'timerImmediate', '.timer-mode [value="finish"]': 'timerFinish',
+      '.timer-start': 'timerStart', '.timer-cancel': 'timerCancel',
       '.follow [value="answer"]': 'followAnswer', '.follow [value="paragraph"]': 'followParagraph',
       '.follow [value="off"]': 'followOff', '.language [value="auto"]': 'autoLanguage',
     };
@@ -298,6 +368,8 @@ export class MobileUI {
     choiceLabel(this.read('.rate'), this.t('rate'));
     choiceLabel(this.read('.follow'), this.t('follow'));
     choiceLabel(this.read('.language'), this.t('language'));
+    choiceLabel(this.read('.font-scale'), this.t('fontScale'));
+    text(this.read('.timer-error'), '');
     text(this.closeButton, this.t('close'));
     text(this.selectPlayButton, this.t('playNear'));
     if (this.panel) text(this.sheetTitle, this.t(this.panel === 'toc' ? 'tocTitle' : 'inboxTitle'));
@@ -360,7 +432,21 @@ export class MobileUI {
     const live = ['playing', 'loading', 'buffering'].includes(state.phase);
     const action = live ? this.t('pause') : view.canRetry || state.phase === 'blocked' ? this.t('resume') : this.t('play');
     text(this.read('.title strong'), view.title);
-    text(this.read('.title small'), view.status || (state.ticket ? timeLabel(state.position) : this.t('expand')));
+    const sleepStatus = this.sleepStatus(view.sleep);
+    const status = view.sleep.kind === 'stopped' && !state.fault ? sleepStatus : view.status || sleepStatus;
+    text(this.read('.title small'), status || (state.ticket ? timeLabel(state.position) : this.t('expand')));
+    text(this.read('.timer-summary'), sleepStatus);
+    this.read<HTMLButtonElement>('.timer-cancel').disabled = view.sleep.kind === 'off';
+    if (previous?.settings.sleepMinutes !== view.settings.sleepMinutes) {
+      this.read<HTMLInputElement>('.timer-minutes').value = String(view.settings.sleepMinutes);
+    }
+    if (previous?.settings.sleepMode !== view.settings.sleepMode) {
+      this.read<HTMLSelectElement>('.timer-mode').value = view.settings.sleepMode;
+    }
+    if (previous?.settings.fontScale !== view.settings.fontScale) {
+      this.host.style.setProperty('--font-scale', String(view.settings.fontScale / 100));
+      this.read<HTMLSelectElement>('.font-scale').value = String(view.settings.fontScale);
+    }
     const mini = this.read<HTMLButtonElement>('.main-play');
     text(mini, live ? 'Ⅱ' : '▶');
     choiceLabel(mini, action);

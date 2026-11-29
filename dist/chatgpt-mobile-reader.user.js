@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Mobile Reader
 // @namespace    chatgpt-mobile-reader
-// @version      0.2.0
+// @version      0.3.0
 // @description  A mobile-first reader for ChatGPT with native audio, continuous playback, conversation navigation, and a reading inbox.
 // @description:zh-CN ChatGPT 原生朗读、连续播放、对话目录和阅读暂存
 // @description:zh-TW ChatGPT 原生朗讀、連續播放、對話目錄和閱讀暫存
@@ -1165,6 +1165,52 @@ SOFTWARE.
     }
   };
 
+  // src/audio/sleep.ts
+  var MAX_SLEEP_MINUTES = 720;
+  function validSleepMinutes(minutes) {
+    return Number.isInteger(minutes) && minutes >= 1 && minutes <= MAX_SLEEP_MINUTES;
+  }
+  function isActivePlayback(phase) {
+    return phase === "playing" || phase === "buffering" || phase === "loading";
+  }
+  var SleepTimer = class {
+    state = { kind: "off" };
+    get counting() {
+      return this.state.kind === "countdown";
+    }
+    get allowsAutomatic() {
+      return this.state.kind === "off" || this.counting;
+    }
+    start(minutes, mode, now = Date.now()) {
+      if (!validSleepMinutes(minutes)) return false;
+      this.state = { kind: "countdown", deadline: now + minutes * 6e4, mode };
+      return true;
+    }
+    clear() {
+      this.state = { kind: "off" };
+    }
+    view(now = Date.now()) {
+      const state = this.state;
+      return state.kind === "countdown" ? { kind: "countdown", seconds: Math.max(0, Math.ceil((state.deadline - now) / 1e3)) } : { kind: state.kind };
+    }
+    /** Return true when the caller must cancel pending queue work and pause. */
+    observe(value, now = Date.now()) {
+      const state = this.state;
+      if (state.kind === "countdown" && now >= state.deadline) {
+        if (state.mode === "finish" && value.ticket && isActivePlayback(value.phase)) {
+          this.state = { kind: "finishing", serial: value.ticket.serial };
+          return false;
+        }
+        this.state = { kind: "stopped" };
+        return true;
+      }
+      if (state.kind === "finishing" && (value.ticket?.serial !== state.serial || !isActivePlayback(value.phase))) {
+        this.state = { kind: "stopped" };
+      }
+      return false;
+    }
+  };
+
   // src/audio/queue.ts
   var PlaybackQueue = class {
     adapter;
@@ -1231,6 +1277,7 @@ SOFTWARE.
     async start(intent, allowLocate) {
       this.options.sync();
       this.reset();
+      if (!this.options.permitsNewPlayback()) return;
       this.intent = intent;
       this.started = false;
       const controller = new AbortController();
@@ -1272,14 +1319,14 @@ SOFTWARE.
         this.publish();
         button2 = await this.adapter.resolveReadButton(intent.id, controller.signal);
       }
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !this.options.permitsNewPlayback()) return;
       if (!button2?.isConnected || !this.adapter.isMounted(intent.id)) {
         this.notice = "missing";
         this.publish();
         return;
       }
       this.begin(answer.id, answer.nativeId, intent);
-      button2.click();
+      if (!controller.signal.aborted && this.engine.snapshot.phase === "loading") button2.click();
     }
     nativeClick(id, stop) {
       if (stop) {
@@ -1334,6 +1381,7 @@ SOFTWARE.
     onMedia(value) {
       if (!value.ticket || !this.isCurrent(value.ticket)) return;
       this.options.changed(value);
+      if (!this.isCurrent(value.ticket) || this.engine.snapshot.phase !== value.phase) return;
       if (this.lastPhase === value.phase) return;
       this.lastPhase = value.phase;
       this.options.debug(value.fault ? `${value.phase}/${value.fault}` : value.phase);
@@ -1353,7 +1401,7 @@ SOFTWARE.
       this.options.sync();
       const value = this.engine.snapshot;
       const intent = this.intent;
-      if (!intent || !this.isCurrent(ticket) || value.phase !== "error" || value.fault === "position") return;
+      if (!intent || !this.isCurrent(ticket) || value.phase !== "error" || value.fault === "position" || !this.options.permitsNewPlayback()) return;
       const retries = intent.retries;
       if (!retries.resumed && (value.fault === "network" || value.fault === "interrupted")) {
         retries.resumed = true;
@@ -1376,7 +1424,7 @@ SOFTWARE.
       const id = this.intent?.id;
       if (!id) return;
       this.options.sync();
-      if (id !== this.intent?.id) return;
+      if (id !== this.intent?.id || !manual && !this.options.permitsNewPlayback()) return;
       const step = this.index.step(id, direction);
       if (step.kind === "track") {
         if (manual || step.row.mounted || this.options.follows()) {
@@ -2170,7 +2218,19 @@ ${text2}` : text2;
     noticeNextGap: "The next response isn't indexed. Load history or scroll and check again.",
     noticeGenerating: "Waiting for the response to be ready for read-aloud.",
     noticeComplete: "Reached the end of the current branch.",
-    noticeChanged: "The conversation branch changed. Choose a response again."
+    noticeChanged: "The conversation branch changed. Choose a response again.",
+    fontScale: "Interface text size",
+    sleepTimer: "Sleep timer",
+    timerMinutes: "Minutes",
+    timerMode: "When time is up",
+    timerImmediate: "Pause immediately",
+    timerFinish: "Finish the current response",
+    timerStart: "Start timer",
+    timerCancel: "Cancel timer",
+    timerInvalid: "Enter a whole number from 1 to 720.",
+    timerRemaining: "Sleep timer {time}",
+    timerFinishing: "Timer elapsed. Finishing this response.",
+    timerStopped: "Sleep timer stopped playback"
   };
 
   // src/i18n/ja.ts
@@ -2279,7 +2339,19 @@ ${text2}` : text2;
     noticeNextGap: "次の回答が目次にありません。履歴を読み込むかスクロールしてから再確認してください。",
     noticeGenerating: "回答の生成と読み上げの準備を待っています。",
     noticeComplete: "現在の分岐の最後まで再生しました。",
-    noticeChanged: "会話の分岐が切り替わりました。回答を選び直してください。"
+    noticeChanged: "会話の分岐が切り替わりました。回答を選び直してください。",
+    fontScale: "文字の大きさ",
+    sleepTimer: "スリープタイマー",
+    timerMinutes: "分数",
+    timerMode: "時間になったら",
+    timerImmediate: "すぐに一時停止",
+    timerFinish: "この回答の再生後に停止",
+    timerStart: "タイマー開始",
+    timerCancel: "タイマーを取り消す",
+    timerInvalid: "1～720 の整数を入力してください。",
+    timerRemaining: "残り {time}",
+    timerFinishing: "時間になりました。この回答の再生後に停止します。",
+    timerStopped: "タイマーで再生を停止しました"
   };
 
   // src/i18n/zh-CN.ts
@@ -2388,7 +2460,19 @@ ${text2}` : text2;
     noticeNextGap: "当前索引缺少相邻回答，请加载历史或滚动后重查。",
     noticeGenerating: "正在等待回答生成或准备好朗读。",
     noticeComplete: "已播到当前分支末尾。",
-    noticeChanged: "当前对话分支已变化，请重新选择回答。"
+    noticeChanged: "当前对话分支已变化，请重新选择回答。",
+    fontScale: "界面字号",
+    sleepTimer: "睡眠定时",
+    timerMinutes: "分钟数",
+    timerMode: "到点后",
+    timerImmediate: "立即暂停",
+    timerFinish: "播完当前回复后停止",
+    timerStart: "开始定时",
+    timerCancel: "取消定时",
+    timerInvalid: "请输入 1 到 720 的整数。",
+    timerRemaining: "定时剩余 {time}",
+    timerFinishing: "定时已到，正在播完当前回复",
+    timerStopped: "定时已停止播放"
   };
 
   // src/i18n/zh-TW.ts
@@ -2497,7 +2581,19 @@ ${text2}` : text2;
     noticeNextGap: "目前索引缺少相鄰的回答，請載入歷史訊息或捲動後再查。",
     noticeGenerating: "正在等待回答產生或準備好朗讀。",
     noticeComplete: "已播放到目前分支的結尾。",
-    noticeChanged: "目前對話分支已變更，請重新選擇回答。"
+    noticeChanged: "目前對話分支已變更，請重新選擇回答。",
+    fontScale: "介面字級",
+    sleepTimer: "睡眠定時",
+    timerMinutes: "分鐘數",
+    timerMode: "計時結束時",
+    timerImmediate: "立即暫停",
+    timerFinish: "播完目前回覆後停止",
+    timerStart: "開始定時",
+    timerCancel: "取消定時",
+    timerInvalid: "請輸入 1 到 720 的整數。",
+    timerRemaining: "定時剩餘 {time}",
+    timerFinishing: "定時已到，正在播完目前回覆",
+    timerStopped: "定時已停止播放"
   };
 
   // src/i18n/index.ts
@@ -2540,7 +2636,17 @@ ${text2}` : text2;
   // src/reading/storage.ts
   var PREFIX = "chatgpt-mobile-reader:v1:";
   var RATES = [0.5, 0.75, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3];
-  var defaults = { continuous: false, follow: "answer", rate: 1, debug: false, language: "auto" };
+  var FONT_SCALES = [80, 90, 100, 110, 120, 130];
+  var defaults = {
+    continuous: false,
+    follow: "answer",
+    rate: 1,
+    debug: false,
+    language: "auto",
+    fontScale: 100,
+    sleepMinutes: 30,
+    sleepMode: "immediate"
+  };
   function nonnegative(value) {
     return typeof value === "number" && Number.isFinite(value) && value >= 0;
   }
@@ -2593,12 +2699,17 @@ ${text2}` : text2;
     settings() {
       const value = record(this.read(PREFIX + "settings"));
       const rate = value?.rate;
+      const fontScale = value?.fontScale;
+      const sleepMinutes = value?.sleepMinutes;
       return {
         continuous: value?.continuous === true,
         follow: value?.follow === "off" || value?.follow === "paragraph" ? value.follow : defaults.follow,
         rate: RATES.includes(rate) ? rate : defaults.rate,
         debug: value?.debug === true,
-        language: isLocale(value?.language) ? value.language : defaults.language
+        language: isLocale(value?.language) ? value.language : defaults.language,
+        fontScale: FONT_SCALES.includes(fontScale) ? fontScale : defaults.fontScale,
+        sleepMinutes: typeof sleepMinutes === "number" && validSleepMinutes(sleepMinutes) ? sleepMinutes : defaults.sleepMinutes,
+        sleepMode: value?.sleepMode === "finish" ? "finish" : defaults.sleepMode
       };
     }
     saveSettings(settings) {
@@ -2639,7 +2750,7 @@ ${text2}` : text2;
   };
 
   // src/ui/reader.css
-  var reader_default = ":host {\n  --surface: #f8f9f6;\n  --control: #e9eeea;\n  --ink: #192622;\n  --muted: #4e625b;\n  --line: #d3dfd8;\n  --accent: #235b4a;\n  --accent-ink: #fff;\n  --danger: #9b3034;\n  --shadow: 0 10px 32px #132c2530;\n  --vw: 100vw;\n  --vh: 100dvh;\n  --vx: 0px;\n  --vb: 0px;\n  --dock: 0px;\n  color-scheme: light;\n  font: 14px/1.45 system-ui, -apple-system, sans-serif;\n  color: var(--ink);\n}\n:host([data-dark]) {\n  --surface: #202a26;\n  --control: #303e38;\n  --ink: #edf4ef;\n  --muted: #b5c5bd;\n  --line: #495b52;\n  --accent: #a1dfc6;\n  --accent-ink: #14372b;\n  --danger: #ffabb0;\n  --shadow: 0 10px 32px #0006;\n  color-scheme: dark;\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden] { display: none !important; }\nbutton, select, textarea, input { font: inherit; }\nbutton, select {\n  touch-action: manipulation;\n  border: 0;\n  border-radius: 11px;\n  background: var(--control);\n  color: var(--ink);\n  cursor: pointer;\n  min-inline-size: 44px;\n  min-block-size: 44px;\n  padding: 0 10px;\n}\nbutton:disabled { opacity: .45; cursor: default; }\nbutton:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible {\n  outline: 2px solid var(--accent);\n  outline-offset: 2px;\n}\nbutton.primary { background: var(--accent); color: var(--accent-ink); font-weight: 680; }\nbutton.plain { background: transparent; }\nbutton.danger { color: var(--danger); }\n.bar, .selection, .toast {\n  position: fixed;\n  left: calc(var(--vx) + var(--vw) / 2);\n  transform: translateX(-50%);\n  z-index: 48;\n  width: min(calc(var(--vw) - 16px), 34rem);\n  max-width: calc(var(--vw) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px);\n}\n.bar {\n  bottom: calc(max(var(--dock), env(safe-area-inset-bottom, 0px)) + 7px);\n  border: 1px solid var(--line);\n  border-radius: 17px;\n  box-shadow: var(--shadow);\n  background: var(--surface);\n  overflow: hidden;\n}\n.compact {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) 44px auto auto;\n  align-items: center;\n  gap: 4px;\n  padding: 5px;\n}\n.compact .title {\n  display: flex;\n  flex-direction: column;\n  justify-content: center;\n  text-align: start;\n  min-width: 0;\n}\n.title strong, .title small { display: block; max-width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }\n.title strong { font-size: 14px; }\nsmall, .scope, .meta, .status, .time, .empty { color: var(--muted); }\n.title small { font-size: 11px; }\n.compact .main-play { border-radius: 50%; padding: 0; font-size: 15px; }\n.compact .entry { padding: 0 7px; font-size: 12px; font-weight: 620; }\n.progress-mini { position: absolute; inset: auto 0 0; height: 3px; background: var(--line); }\n.progress-mini > span { display: block; height: 100%; background: var(--accent); width: 0; }\n.expanded {\n  border-bottom: 1px solid var(--line);\n  overflow-y: auto;\n  overscroll-behavior: contain;\n  padding: 8px 11px 10px;\n  max-height: min(19rem, calc(var(--vh) - var(--dock) - 79px));\n}\n.seek { display: block; width: 100%; height: 44px; padding: 0; margin: 0; accent-color: var(--accent); }\n.time { display: flex; justify-content: space-between; margin-top: -4px; font-size: 12px; font-variant-numeric: tabular-nums; }\n.transport { display: grid; grid-template-columns: repeat(5, minmax(44px, 1fr)); gap: 4px; margin: 8px 0; }\n.transport button { padding: 0 3px; font-size: 12px; }\n.options, .secondary, .batch, .inline-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n}\n.options button, .options select, .secondary button { font-size: 12px; }\n.options label { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }\n.secondary { margin-top: 5px; }\n.status { margin: 4px 0; font-size: 12px; overflow-wrap: anywhere; }\n.status:empty { display: none; }\n.setting-debug { margin-inline-start: auto; display: inline-flex; align-items: center; min-height: 44px; gap: 4px; color: var(--muted); font-size: 12px; }\n.setting-debug input { accent-color: var(--accent); }\n.selection, .toast {\n  width: max-content;\n  max-width: min(calc(var(--vw) - 18px), 34rem);\n  bottom: var(--above-bar, calc(var(--dock) + 66px));\n  box-shadow: var(--shadow);\n  background: var(--surface);\n  border: 1px solid var(--line);\n  border-radius: 13px;\n  padding: 4px;\n  display: flex;\n  gap: 4px;\n  align-items: center;\n}\n.selection { z-index: 49; }\n.toast { padding: 8px 13px; margin: 0; font-size: 13px; z-index: 50; }\n.sheet {\n  position: fixed;\n  inset: auto auto var(--vb) calc(var(--vx) + var(--vw) / 2);\n  transform: translateX(-50%);\n  padding: 0;\n  margin: 0;\n  width: min(var(--vw), 40rem);\n  max-width: 100%;\n  max-height: min(calc(var(--vh) - 9px), 38rem);\n  border: 1px solid var(--line);\n  border-radius: 20px 20px 0 0;\n  background: var(--surface);\n  color: var(--ink);\n  box-shadow: var(--shadow);\n  overflow: hidden;\n}\n.sheet::backdrop { background: #07161272; }\n.sheet-inner { display: flex; flex-direction: column; max-height: min(calc(var(--vh) - 12px), 38rem); min-height: min(19rem, 62dvh); padding-bottom: env(safe-area-inset-bottom, 0px); }\n.sheet-head {\n  padding: 7px 11px 3px 15px;\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  gap: 10px;\n  flex: none;\n}\nh2 { font-size: 18px; margin: 0; letter-spacing: .01em; }\n.sheet-body { display: flex; flex-direction: column; min-height: 0; flex: 1; }\n.scope { display: flex; justify-content: space-between; align-items: center; gap: 5px; padding: 0 10px 6px 15px; font-size: 12px; flex: none; }\n.scope button { font-size: 12px; }\n.sheet-scroll {\n  min-height: 0;\n  flex: 1;\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 0 9px 7px;\n  scrollbar-width: thin;\n}\n.row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) 49px;\n  gap: 5px;\n  border-top: 1px solid var(--line);\n  align-items: center;\n}\n.row > button { padding: 6px; }\n.row .jump { display: grid; grid-template-columns: 2ch minmax(0, 1fr); text-align: start; align-items: center; gap: 10px; background: transparent; }\n.row .ordinal { color: var(--muted); font-size: 12px; align-self: start; margin-top: 1px; font-variant-numeric: tabular-nums; }\n.row-title { overflow-wrap: anywhere; }\n.row .row-state { display: block; color: var(--muted); font-size: 11px; }\n.row[data-playing] { background: var(--control); }\n.row[data-playing] .row-state { color: var(--accent); font-weight: 650; }\n.row[data-browsing] .ordinal { color: var(--accent); font-weight: 730; }\n.row .row-play { font-size: 12px; }\n.batch { flex: none; border-top: 1px solid var(--line); padding: 4px 8px; }\n.batch button, .inline-actions button { font-size: 12px; }\n.inbox-card { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 3px; border-top: 1px solid var(--line); padding: 7px 0; }\n.check { display: grid; place-items: center; width: 44px; height: 44px; }\n.check input { width: 19px; height: 19px; accent-color: var(--accent); }\n.inbox-content { min-width: 0; }\n.inbox-content p { margin: 0 0 4px; overflow-wrap: anywhere; }\n.inbox-content .meta { font-size: 11px; }\n.inbox-content blockquote {\n  margin: 5px 0;\n  border-inline-start: 2px solid var(--line);\n  padding: 0 8px;\n  overflow: auto;\n  max-height: 10rem;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\ntextarea {\n  display: block;\n  width: 100%;\n  min-height: 44px;\n  resize: vertical;\n  padding: 6px 8px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  color: var(--ink);\n  background: transparent;\n}\n.empty { margin: 12px 8px; padding: 12px 0; }\n.sheet-status { margin: 0; padding: 0 14px; }\n.inline-actions { margin-top: 5px; }\n.manual { padding: 6px 10px; }\n@media (max-height: 440px) {\n  .expanded { max-height: max(68px, calc(var(--vh) - var(--dock) - 69px)); }\n  .sheet-head { padding-top: 2px; }\n}\n\n.options select { max-inline-size: 100%; }\n.selection { flex-wrap: wrap; }\n.selection button { max-inline-size: 100%; }\n.language-option { max-inline-size: 100%; flex-wrap: wrap; }\n";
+  var reader_default = ":host {\n  --surface: #f8f9f6;\n  --control: #e9eeea;\n  --ink: #192622;\n  --muted: #4e625b;\n  --line: #d3dfd8;\n  --accent: #235b4a;\n  --accent-ink: #fff;\n  --danger: #9b3034;\n  --shadow: 0 10px 32px #132c2530;\n  --vw: 100vw;\n  --vh: 100dvh;\n  --vx: 0px;\n  --vb: 0px;\n  --dock: 0px;\n  color-scheme: light;\n  --font-scale: 1;\n  font: calc(14px * var(--font-scale))/1.45 system-ui, -apple-system, sans-serif;\n  color: var(--ink);\n}\n:host([data-dark]) {\n  --surface: #202a26;\n  --control: #303e38;\n  --ink: #edf4ef;\n  --muted: #b5c5bd;\n  --line: #495b52;\n  --accent: #a1dfc6;\n  --accent-ink: #14372b;\n  --danger: #ffabb0;\n  --shadow: 0 10px 32px #0006;\n  color-scheme: dark;\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden] { display: none !important; }\nbutton, select, textarea, input { font: inherit; }\nbutton, select {\n  touch-action: manipulation;\n  border: 0;\n  border-radius: 11px;\n  background: var(--control);\n  color: var(--ink);\n  cursor: pointer;\n  min-inline-size: 44px;\n  min-block-size: 44px;\n  padding: 0 10px;\n}\nbutton:disabled { opacity: .45; cursor: default; }\nbutton:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible {\n  outline: 2px solid var(--accent);\n  outline-offset: 2px;\n}\nbutton.primary { background: var(--accent); color: var(--accent-ink); font-weight: 680; }\nbutton.plain { background: transparent; }\nbutton.danger { color: var(--danger); }\n.bar, .selection, .toast {\n  position: fixed;\n  left: calc(var(--vx) + var(--vw) / 2);\n  transform: translateX(-50%);\n  z-index: 48;\n  width: min(calc(var(--vw) - 16px), 34rem);\n  max-width: calc(var(--vw) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px);\n}\n.bar {\n  bottom: calc(max(var(--dock), env(safe-area-inset-bottom, 0px)) + 7px);\n  border: 1px solid var(--line);\n  border-radius: 17px;\n  box-shadow: var(--shadow);\n  background: var(--surface);\n  overflow: hidden;\n}\n.compact {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) 44px auto auto;\n  align-items: center;\n  gap: 4px;\n  padding: 5px;\n}\n.compact .title {\n  display: flex;\n  flex-direction: column;\n  justify-content: center;\n  text-align: start;\n  min-width: 0;\n}\n.title strong, .title small { display: block; max-width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }\n.title strong { font-size: calc(14px * var(--font-scale)); }\nsmall, .scope, .meta, .status, .time, .empty { color: var(--muted); }\n.title small { font-size: calc(11px * var(--font-scale)); }\n.compact .main-play { border-radius: 50%; padding: 0; font-size: calc(15px * var(--font-scale)); }\n.compact .entry { padding: 0 7px; font-size: calc(12px * var(--font-scale)); font-weight: 620; }\n.progress-mini { position: absolute; inset: auto 0 0; height: 3px; background: var(--line); }\n.progress-mini > span { display: block; height: 100%; background: var(--accent); width: 0; }\n.expanded {\n  border-bottom: 1px solid var(--line);\n  overflow-y: auto;\n  overscroll-behavior: contain;\n  padding: 8px 11px 10px;\n  max-height: min(19rem, calc(var(--vh) - var(--dock) - 79px));\n}\n.seek { display: block; width: 100%; height: 44px; padding: 0; margin: 0; accent-color: var(--accent); }\n.time { display: flex; justify-content: space-between; margin-top: -4px; font-size: calc(12px * var(--font-scale)); font-variant-numeric: tabular-nums; }\n.transport { display: grid; grid-template-columns: repeat(5, minmax(44px, 1fr)); gap: 4px; margin: 8px 0; }\n.transport button { padding: 0 3px; font-size: calc(12px * var(--font-scale)); }\n.options, .secondary, .batch, .inline-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n}\n.options button, .options select, .secondary button { font-size: calc(12px * var(--font-scale)); }\n.options label { display: flex; align-items: center; gap: 4px; font-size: calc(12px * var(--font-scale)); color: var(--muted); }\n.secondary { margin-top: 5px; }\n.status { margin: 4px 0; font-size: calc(12px * var(--font-scale)); overflow-wrap: anywhere; }\n.status:empty { display: none; }\n.setting-debug { margin-inline-start: auto; display: inline-flex; align-items: center; min-height: 44px; gap: 4px; color: var(--muted); font-size: calc(12px * var(--font-scale)); }\n.setting-debug input { accent-color: var(--accent); }\n.selection, .toast {\n  width: max-content;\n  max-width: min(calc(var(--vw) - 18px), 34rem);\n  bottom: var(--above-bar, calc(var(--dock) + 66px));\n  box-shadow: var(--shadow);\n  background: var(--surface);\n  border: 1px solid var(--line);\n  border-radius: 13px;\n  padding: 4px;\n  display: flex;\n  gap: 4px;\n  align-items: center;\n}\n.selection { z-index: 49; }\n.toast { padding: 8px 13px; margin: 0; font-size: calc(13px * var(--font-scale)); z-index: 50; }\n.sheet {\n  position: fixed;\n  inset: auto auto var(--vb) calc(var(--vx) + var(--vw) / 2);\n  transform: translateX(-50%);\n  padding: 0;\n  margin: 0;\n  width: min(var(--vw), 40rem);\n  max-width: 100%;\n  max-height: min(calc(var(--vh) - 9px), 38rem);\n  border: 1px solid var(--line);\n  border-radius: 20px 20px 0 0;\n  background: var(--surface);\n  color: var(--ink);\n  box-shadow: var(--shadow);\n  overflow: hidden;\n}\n.sheet::backdrop { background: #07161272; }\n.sheet-inner { display: flex; flex-direction: column; max-height: min(calc(var(--vh) - 12px), 38rem); min-height: min(19rem, 62dvh); padding-bottom: env(safe-area-inset-bottom, 0px); }\n.sheet-head {\n  padding: 7px 11px 3px 15px;\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  gap: 10px;\n  flex: none;\n}\nh2 { font-size: calc(18px * var(--font-scale)); margin: 0; letter-spacing: .01em; }\n.sheet-body { display: flex; flex-direction: column; min-height: 0; flex: 1; }\n.scope { display: flex; justify-content: space-between; align-items: center; gap: 5px; padding: 0 10px 6px 15px; font-size: calc(12px * var(--font-scale)); flex: none; }\n.scope button { font-size: calc(12px * var(--font-scale)); }\n.sheet-scroll {\n  min-height: 0;\n  flex: 1;\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 0 9px 7px;\n  scrollbar-width: thin;\n}\n.row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) 49px;\n  gap: 5px;\n  border-top: 1px solid var(--line);\n  align-items: center;\n}\n.row > button { padding: 6px; }\n.row .jump { display: grid; grid-template-columns: 2ch minmax(0, 1fr); text-align: start; align-items: center; gap: 10px; background: transparent; }\n.row .ordinal { color: var(--muted); font-size: calc(12px * var(--font-scale)); align-self: start; margin-top: 1px; font-variant-numeric: tabular-nums; }\n.row-title { overflow-wrap: anywhere; }\n.row .row-state { display: block; color: var(--muted); font-size: calc(11px * var(--font-scale)); }\n.row[data-playing] { background: var(--control); }\n.row[data-playing] .row-state { color: var(--accent); font-weight: 650; }\n.row[data-browsing] .ordinal { color: var(--accent); font-weight: 730; }\n.row .row-play { font-size: calc(12px * var(--font-scale)); }\n.batch { flex: none; border-top: 1px solid var(--line); padding: 4px 8px; }\n.batch button, .inline-actions button { font-size: calc(12px * var(--font-scale)); }\n.inbox-card { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 3px; border-top: 1px solid var(--line); padding: 7px 0; }\n.check { display: grid; place-items: center; width: 44px; height: 44px; }\n.check input { width: 19px; height: 19px; accent-color: var(--accent); }\n.inbox-content { min-width: 0; }\n.inbox-content p { margin: 0 0 4px; overflow-wrap: anywhere; }\n.inbox-content .meta { font-size: calc(11px * var(--font-scale)); }\n.inbox-content blockquote {\n  margin: 5px 0;\n  border-inline-start: 2px solid var(--line);\n  padding: 0 8px;\n  overflow: auto;\n  max-height: 10rem;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\ntextarea {\n  display: block;\n  width: 100%;\n  min-height: 44px;\n  resize: vertical;\n  padding: 6px 8px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  color: var(--ink);\n  background: transparent;\n}\n.empty { margin: 12px 8px; padding: 12px 0; }\n.sheet-status { margin: 0; padding: 0 14px; }\n.inline-actions { margin-top: 5px; }\n.manual { padding: 6px 10px; }\n@media (max-height: 440px) {\n  .expanded { max-height: max(68px, calc(var(--vh) - var(--dock) - 69px)); }\n  .sheet-head { padding-top: 2px; }\n}\n\n.options select { max-inline-size: 100%; }\n.selection { flex-wrap: wrap; }\n.selection button { max-inline-size: 100%; }\n.language-option { max-inline-size: 100%; flex-wrap: wrap; }\n\n.font-option { max-inline-size: 100%; flex-wrap: wrap; }\n.sleep-timer {\n  border-top: 1px solid var(--line);\n  margin-block-start: 6px;\n}\n.sleep-timer summary {\n  min-block-size: 44px;\n  padding: 10px 0;\n  cursor: pointer;\n  touch-action: manipulation;\n}\n.timer-summary { margin-inline-start: 8px; }\n.timer-form {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.timer-form label {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n  max-inline-size: 100%;\n}\n.timer-form select { max-inline-size: 100%; }\n.timer-minutes {\n  min-block-size: 44px;\n  inline-size: 5.5em;\n  padding: 0 6px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  color: var(--ink);\n  background: var(--surface);\n}\n.timer-error { align-self: center; color: var(--danger); }\n.timer-error:empty { display: none; }\n";
 
   // src/ui/mobile.ts
   var HISTORY_PANEL = "__chatgptMobileReaderPanel";
@@ -2842,7 +2953,15 @@ ${text2}` : text2;
       language.addEventListener("change", () => this.actions.language(isLocale(language.value) ? language.value : "auto"));
       const languageOption = element("label", "language-option");
       languageOption.append(element("span", "language-label"), language);
-      options.append(rate, mode, follow, languageOption);
+      const font = element("select", "font-scale");
+      for (const scale of FONT_SCALES) selectOption(font, `${scale}%`, String(scale));
+      font.addEventListener("change", () => {
+        const scale = FONT_SCALES.find((value) => String(value) === font.value);
+        if (scale !== void 0) this.actions.fontScale(scale);
+      });
+      const fontOption = element("label", "font-option");
+      fontOption.append(element("span", "font-label"), font);
+      options.append(rate, mode, follow, languageOption, fontOption);
       const secondary = this.read(".secondary");
       const debug = document.createElement("label");
       debug.className = "setting-debug";
@@ -2858,6 +2977,7 @@ ${text2}` : text2;
         button(this.t("retry"), this.actions.retry, "retry"),
         debug
       );
+      this.expanded.append(this.makeSleepControls());
       this.closeButton = button("", () => this.close(), "plain");
       this.read(".sheet-head").append(this.closeButton);
       this.read(".scope", this.toc).append(button(this.t("loadOlder"), this.actions.scan, "scan"));
@@ -2881,6 +3001,53 @@ ${text2}` : text2;
       this.localize();
       document.body.append(this.host);
     }
+    makeSleepControls() {
+      const details = element("details", "sleep-timer");
+      const summary = element("summary");
+      summary.append(element("span", "timer-label"), element("small", "timer-summary"));
+      details.append(summary);
+      const form = element("form", "timer-form");
+      form.noValidate = true;
+      const minutes = element("input", "timer-minutes");
+      minutes.type = "number";
+      minutes.inputMode = "numeric";
+      minutes.min = "1";
+      minutes.max = String(MAX_SLEEP_MINUTES);
+      minutes.step = "1";
+      const duration = element("label", "timer-duration");
+      duration.append(element("span", "timer-minutes-label"), minutes);
+      const mode = element("select", "timer-mode");
+      selectOption(mode, "", "immediate");
+      selectOption(mode, "", "finish");
+      const behavior = element("label", "timer-behavior");
+      behavior.append(element("span", "timer-mode-label"), mode);
+      const start = element("button", "timer-start primary");
+      start.type = "submit";
+      const cancel = button("", () => this.actions.cancelSleep(), "timer-cancel");
+      const error = element("span", "timer-error");
+      error.setAttribute("role", "alert");
+      form.append(duration, behavior, start, cancel, error);
+      minutes.addEventListener("input", () => text(error, ""));
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const value = minutes.valueAsNumber;
+        if (!validSleepMinutes(value)) {
+          text(error, this.t("timerInvalid"));
+          minutes.focus();
+          return;
+        }
+        text(error, "");
+        this.actions.startSleep(value, mode.value === "finish" ? "finish" : "immediate");
+      });
+      details.append(form);
+      return details;
+    }
+    sleepStatus(sleep) {
+      if (sleep.kind === "countdown") return this.t("timerRemaining", { time: timeLabel(sleep.seconds) });
+      if (sleep.kind === "finishing") return this.t("timerFinishing");
+      if (sleep.kind === "stopped") return this.t("timerStopped");
+      return "";
+    }
     localize() {
       this.host.lang = this.locale;
       const labels = {
@@ -2894,6 +3061,14 @@ ${text2}` : text2;
         ".debug-label": "debug",
         ".save-selection": "saveSelection",
         ".language-label": "language",
+        ".font-label": "fontScale",
+        ".timer-label": "sleepTimer",
+        ".timer-minutes-label": "timerMinutes",
+        ".timer-mode-label": "timerMode",
+        '.timer-mode [value="immediate"]': "timerImmediate",
+        '.timer-mode [value="finish"]': "timerFinish",
+        ".timer-start": "timerStart",
+        ".timer-cancel": "timerCancel",
         '.follow [value="answer"]': "followAnswer",
         '.follow [value="paragraph"]': "followParagraph",
         '.follow [value="off"]': "followOff",
@@ -2904,6 +3079,8 @@ ${text2}` : text2;
       choiceLabel(this.read(".rate"), this.t("rate"));
       choiceLabel(this.read(".follow"), this.t("follow"));
       choiceLabel(this.read(".language"), this.t("language"));
+      choiceLabel(this.read(".font-scale"), this.t("fontScale"));
+      text(this.read(".timer-error"), "");
       text(this.closeButton, this.t("close"));
       text(this.selectPlayButton, this.t("playNear"));
       if (this.panel) text(this.sheetTitle, this.t(this.panel === "toc" ? "tocTitle" : "inboxTitle"));
@@ -2964,7 +3141,21 @@ ${text2}` : text2;
       const live = ["playing", "loading", "buffering"].includes(state.phase);
       const action = live ? this.t("pause") : view.canRetry || state.phase === "blocked" ? this.t("resume") : this.t("play");
       text(this.read(".title strong"), view.title);
-      text(this.read(".title small"), view.status || (state.ticket ? timeLabel(state.position) : this.t("expand")));
+      const sleepStatus = this.sleepStatus(view.sleep);
+      const status = view.sleep.kind === "stopped" && !state.fault ? sleepStatus : view.status || sleepStatus;
+      text(this.read(".title small"), status || (state.ticket ? timeLabel(state.position) : this.t("expand")));
+      text(this.read(".timer-summary"), sleepStatus);
+      this.read(".timer-cancel").disabled = view.sleep.kind === "off";
+      if (previous?.settings.sleepMinutes !== view.settings.sleepMinutes) {
+        this.read(".timer-minutes").value = String(view.settings.sleepMinutes);
+      }
+      if (previous?.settings.sleepMode !== view.settings.sleepMode) {
+        this.read(".timer-mode").value = view.settings.sleepMode;
+      }
+      if (previous?.settings.fontScale !== view.settings.fontScale) {
+        this.host.style.setProperty("--font-scale", String(view.settings.fontScale / 100));
+        this.read(".font-scale").value = String(view.settings.fontScale);
+      }
       const mini = this.read(".main-play");
       text(mini, live ? "Ⅱ" : "▶");
       choiceLabel(mini, action);
@@ -3294,10 +3485,16 @@ ${text2}` : text2;
       rejected: (ticket, audio, error) => this.engine.rejected(ticket, audio, error),
       history: (id, branch) => this.nativeHistory(id, branch)
     });
+    sleep = new SleepTimer();
+    sleepTick;
     engine = new AudioEngine(this.capture, (value) => this.queue.onMedia(value));
     queue = new PlaybackQueue(this.adapter, this.index, this.engine, {
       sync: () => this.refresh(),
       continuous: () => this.settings.continuous,
+      permitsNewPlayback: () => {
+        this.observeSleep(this.engine.snapshot);
+        return this.sleep.allowsAutomatic;
+      },
       follows: () => this.follow.enabled && !this.ui?.hasPanel,
       changed: (value) => this.changed(value),
       debug: (event) => {
@@ -3327,10 +3524,7 @@ ${text2}` : text2;
     mount() {
       this.ui = new MobileUI({
         toggle: () => this.toggle(),
-        move: (delta) => {
-          this.stopMovement();
-          this.queue.advance(delta);
-        },
+        move: (delta) => this.moveTrack(delta),
         seek: (seconds) => this.queue.seek(seconds),
         rate: (rate) => {
           this.updateSettings({ rate });
@@ -3344,9 +3538,13 @@ ${text2}` : text2;
         },
         debug: (debug) => this.updateSettings({ debug }),
         language: (language) => this.updateSettings({ language }),
+        fontScale: (fontScale) => this.updateSettings({ fontScale }),
+        startSleep: (minutes, mode) => this.startSleep(minutes, mode),
+        cancelSleep: () => this.cancelSleep(),
         returnTo: () => void this.returnTo(),
         retry: () => {
           this.stopMovement();
+          this.beforeManualPlayback();
           this.queue.retry();
         },
         download: () => {
@@ -3383,6 +3581,7 @@ ${text2}` : text2;
         if (action) {
           this.refresh();
           this.stopMovement();
+          if (!action.stop) this.beforeManualPlayback();
           this.queue.nativeClick(action.id, action.stop);
         }
       }, true);
@@ -3412,10 +3611,13 @@ ${text2}` : text2;
       });
       document.addEventListener("scroll", () => this.render(), { capture: true, passive: true });
       document.addEventListener("visibilitychange", () => {
+        this.observeSleep(this.engine.snapshot);
+        this.render();
         if (document.hidden) this.savePosition(this.snapshot, true);
         else this.refresh();
       });
       window.addEventListener("pagehide", () => {
+        this.cancelSleep();
         this.savePosition(this.snapshot, true);
         this.queue.reset();
         this.stopMovement();
@@ -3464,6 +3666,7 @@ ${text2}` : text2;
       }
     }
     changed(value) {
+      if (this.observeSleep(value)) value = this.engine.snapshot;
       this.snapshot = value;
       if (!this.ui?.hasPanel) this.follow.update(value);
       this.savePosition(value);
@@ -3492,7 +3695,7 @@ ${text2}` : text2;
         this.mediaControls = true;
         const handlers = {
           play: () => {
-            if (this.queue.media.phase !== "playing") this.queue.toggle();
+            if (!isActivePlayback(this.queue.media.phase)) this.toggle();
           },
           pause: () => this.queue.pause(),
           seekbackward: (action) => this.queue.seek(this.queue.media.position - (action.seekOffset ?? 10)),
@@ -3500,8 +3703,8 @@ ${text2}` : text2;
           seekto: (action) => {
             if (action.seekTime !== void 0) this.queue.seek(action.seekTime);
           },
-          previoustrack: () => this.queue.advance(-1),
-          nexttrack: () => this.queue.advance(1)
+          previoustrack: () => this.moveTrack(-1),
+          nexttrack: () => this.moveTrack(1)
         };
         for (const [action, handler] of Object.entries(handlers)) {
           try {
@@ -3555,6 +3758,7 @@ ${text2}` : text2;
           state: value,
           settings: this.settings,
           locale: this.locale,
+          sleep: this.sleep.view(),
           status: this.currentStatus() || (bookmark ? this.t("resumePrevious", { time: timeLabel(bookmark.seconds) }) : ""),
           canRetry,
           canReturn: Boolean(track),
@@ -3574,6 +3778,7 @@ ${text2}` : text2;
       const id = this.adapter.id;
       if (!id) return;
       this.stopMovement();
+      if (!isActivePlayback(this.engine.snapshot.phase) && this.queue.notice !== "locating") this.beforeManualPlayback();
       if (this.queue.toggle()) return;
       const saved = this.storage.checkpoint(id);
       if (saved) {
@@ -3587,7 +3792,40 @@ ${text2}` : text2;
     }
     openTrack(id, target, duration) {
       this.stopMovement();
+      this.beforeManualPlayback();
       this.queue.open(id, target, duration);
+    }
+    moveTrack(delta) {
+      this.stopMovement();
+      this.beforeManualPlayback();
+      this.queue.advance(delta);
+    }
+    startSleep(minutes, mode) {
+      if (!this.sleep.start(minutes, mode)) return;
+      this.updateSettings({ sleepMinutes: minutes, sleepMode: mode });
+      this.sleepTick ??= window.setInterval(() => {
+        this.observeSleep(this.engine.snapshot);
+        this.render();
+      }, 1e3);
+    }
+    stopSleepTick() {
+      clearInterval(this.sleepTick);
+      this.sleepTick = void 0;
+    }
+    cancelSleep() {
+      this.sleep.clear();
+      this.stopSleepTick();
+      this.render();
+    }
+    beforeManualPlayback() {
+      this.observeSleep(this.engine.snapshot);
+      if (!this.sleep.allowsAutomatic) this.cancelSleep();
+    }
+    observeSleep(value) {
+      const pause = this.sleep.observe(value);
+      if (!this.sleep.counting && this.sleepTick !== void 0) this.stopSleepTick();
+      if (pause) this.queue.pause();
+      return pause;
     }
     updateSettings(change) {
       this.settings = { ...this.settings, ...change };

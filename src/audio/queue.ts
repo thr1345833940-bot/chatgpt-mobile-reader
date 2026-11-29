@@ -15,6 +15,7 @@ interface Intent {
 interface QueueOptions {
   sync(): void;
   continuous(): boolean;
+  permitsNewPlayback(): boolean;
   follows(): boolean;
   changed(value: Playback): void;
   debug(event: string): void;
@@ -89,6 +90,7 @@ export class PlaybackQueue {
   private async start(intent: Intent, allowLocate: boolean): Promise<void> {
     this.options.sync();
     this.reset();
+    if (!this.options.permitsNewPlayback()) return;
     this.intent = intent;
     this.started = false;
     const controller = new AbortController();
@@ -121,12 +123,12 @@ export class PlaybackQueue {
       this.publish();
       button = await this.adapter.resolveReadButton(intent.id, controller.signal);
     }
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || !this.options.permitsNewPlayback()) return;
     if (!button?.isConnected || !this.adapter.isMounted(intent.id)) {
       this.notice = 'missing'; this.publish(); return;
     }
     this.begin(answer.id, answer.nativeId, intent);
-    button.click();
+    if (!controller.signal.aborted && this.engine.snapshot.phase === 'loading') button.click();
   }
 
   nativeClick(id: string, stop: boolean): void {
@@ -186,6 +188,7 @@ export class PlaybackQueue {
   onMedia(value: Playback): void {
     if (!value.ticket || !this.isCurrent(value.ticket)) return;
     this.options.changed(value);
+    if (!this.isCurrent(value.ticket) || this.engine.snapshot.phase !== value.phase) return;
     if (this.lastPhase === value.phase) return;
     this.lastPhase = value.phase;
     this.options.debug(value.fault ? `${value.phase}/${value.fault}` : value.phase);
@@ -206,7 +209,8 @@ export class PlaybackQueue {
     this.options.sync();
     const value = this.engine.snapshot;
     const intent = this.intent;
-    if (!intent || !this.isCurrent(ticket) || value.phase !== 'error' || value.fault === 'position') return;
+    if (!intent || !this.isCurrent(ticket) || value.phase !== 'error' || value.fault === 'position'
+        || !this.options.permitsNewPlayback()) return;
     const retries = intent.retries;
     if (!retries.resumed && (value.fault === 'network' || value.fault === 'interrupted')) {
       retries.resumed = true;
@@ -229,7 +233,7 @@ export class PlaybackQueue {
     const id = this.intent?.id;
     if (!id) return;
     this.options.sync();
-    if (id !== this.intent?.id) return;
+    if (id !== this.intent?.id || (!manual && !this.options.permitsNewPlayback())) return;
     const step = this.index.step(id, direction);
     if (step.kind === 'track') {
       if (manual || step.row.mounted || this.options.follows()) {

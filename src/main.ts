@@ -1,5 +1,6 @@
 import { NativeAudioCapture } from './audio/capture.ts';
 import { AudioEngine, type Playback, type Target } from './audio/engine.ts';
+import { isActivePlayback, SleepTimer, type SleepMode } from './audio/sleep.ts';
 import { PlaybackQueue } from './audio/queue.ts';
 import { ChatGPTAdapter } from './chatgpt/site.ts';
 import { ConversationIndex, type BranchMessage } from './chatgpt/index.ts';
@@ -47,10 +48,16 @@ class MobileReader {
     rejected: (ticket, audio, error) => this.engine.rejected(ticket, audio, error),
     history: (id, branch) => this.nativeHistory(id, branch),
   });
+  private sleep = new SleepTimer();
+  private sleepTick?: number;
   private engine: AudioEngine = new AudioEngine(this.capture, value => this.queue.onMedia(value));
   private queue: PlaybackQueue = new PlaybackQueue(this.adapter, this.index, this.engine, {
     sync: () => this.refresh(),
     continuous: () => this.settings.continuous,
+    permitsNewPlayback: () => {
+      this.observeSleep(this.engine.snapshot);
+      return this.sleep.allowsAutomatic;
+    },
     follows: () => this.follow.enabled && !this.ui?.hasPanel,
     changed: value => this.changed(value),
     debug: event => { if (this.settings.debug) console.debug('[ChatGPT Mobile Reader] ' + event); },
@@ -80,7 +87,7 @@ class MobileReader {
   private mount(): void {
     this.ui = new MobileUI({
       toggle: () => this.toggle(),
-      move: delta => { this.stopMovement(); this.queue.advance(delta); },
+      move: delta => this.moveTrack(delta),
       seek: seconds => this.queue.seek(seconds),
       rate: rate => { this.updateSettings({ rate }); this.queue.rate(rate); },
       continuous: () => this.updateSettings({ continuous: !this.settings.continuous }),
@@ -91,8 +98,15 @@ class MobileReader {
       },
       debug: debug => this.updateSettings({ debug }),
       language: language => this.updateSettings({ language }),
+      fontScale: fontScale => this.updateSettings({ fontScale }),
+      startSleep: (minutes, mode) => this.startSleep(minutes, mode),
+      cancelSleep: () => this.cancelSleep(),
       returnTo: () => void this.returnTo(),
-      retry: () => { this.stopMovement(); this.queue.retry(); },
+      retry: () => {
+        this.stopMovement();
+        this.beforeManualPlayback();
+        this.queue.retry();
+      },
       download: () => {
         const row = this.queue.trackId && this.index.get(this.queue.trackId);
         if (!this.queue.download(row ? this.t('downloadName', { number: row.number }) : this.t('readAloudName'))) this.ui?.message(this.t('noDownload'));
@@ -126,6 +140,7 @@ class MobileReader {
       if (action) {
         this.refresh();
         this.stopMovement();
+        if (!action.stop) this.beforeManualPlayback();
         this.queue.nativeClick(action.id, action.stop);
       }
     }, true);
@@ -156,10 +171,13 @@ class MobileReader {
     });
     document.addEventListener('scroll', () => this.render(), { capture: true, passive: true });
     document.addEventListener('visibilitychange', () => {
+      this.observeSleep(this.engine.snapshot);
+      this.render();
       if (document.hidden) this.savePosition(this.snapshot, true);
       else this.refresh();
     });
     window.addEventListener('pagehide', () => {
+      this.cancelSleep();
       this.savePosition(this.snapshot, true);
       this.queue.reset();
       this.stopMovement();
@@ -210,6 +228,7 @@ class MobileReader {
   }
 
   private changed(value: Playback): void {
+    if (this.observeSleep(value)) value = this.engine.snapshot;
     this.snapshot = value;
     if (!this.ui?.hasPanel) this.follow.update(value);
     this.savePosition(value);
@@ -239,13 +258,13 @@ class MobileReader {
     if (value.ticket && !this.mediaControls && value.phase === 'playing') {
       this.mediaControls = true;
       const handlers: Partial<Record<MediaSessionAction, MediaSessionActionHandler>> = {
-        play: () => { if (this.queue.media.phase !== 'playing') this.queue.toggle(); },
+        play: () => { if (!isActivePlayback(this.queue.media.phase)) this.toggle(); },
         pause: () => this.queue.pause(),
         seekbackward: action => this.queue.seek(this.queue.media.position - (action.seekOffset ?? 10)),
         seekforward: action => this.queue.seek(this.queue.media.position + (action.seekOffset ?? 10)),
         seekto: action => { if (action.seekTime !== undefined) this.queue.seek(action.seekTime); },
-        previoustrack: () => this.queue.advance(-1),
-        nexttrack: () => this.queue.advance(1),
+        previoustrack: () => this.moveTrack(-1),
+        nexttrack: () => this.moveTrack(1),
       };
       for (const [action, handler] of Object.entries(handlers)) {
         try { session.setActionHandler(action as MediaSessionAction, handler); } catch { /* Optional platform action. */ }
@@ -291,7 +310,7 @@ class MobileReader {
       const canRetry = ['error', 'blocked'].includes(value.phase)
         || ['missing', 'next-locate', 'next-gap'].includes(this.queue.notice ?? '');
       this.ui?.render({
-        id, title, state: value, settings: this.settings, locale: this.locale,
+        id, title, state: value, settings: this.settings, locale: this.locale, sleep: this.sleep.view(),
         status: this.currentStatus() || (bookmark ? this.t('resumePrevious', { time: timeLabel(bookmark.seconds) }) : ''),
         canRetry, canReturn: Boolean(track), canStart: Boolean(track || bookmark || this.index.rows.some(entry => entry.answer?.state === 'ready')),
         suspended: this.follow.suspended && this.settings.follow !== 'off',
@@ -305,6 +324,7 @@ class MobileReader {
     const id = this.adapter.id;
     if (!id) return;
     this.stopMovement();
+    if (!isActivePlayback(this.engine.snapshot.phase) && this.queue.notice !== 'locating') this.beforeManualPlayback();
     if (this.queue.toggle()) return;
     const saved = this.storage.checkpoint(id);
     if (saved) { this.openTrack(saved.answerId, { seconds: saved.seconds }, saved.duration); return; }
@@ -317,7 +337,46 @@ class MobileReader {
 
   private openTrack(id: string, target?: Target, duration?: number): void {
     this.stopMovement();
+    this.beforeManualPlayback();
     this.queue.open(id, target, duration);
+  }
+
+  private moveTrack(delta: -1 | 1): void {
+    this.stopMovement();
+    this.beforeManualPlayback();
+    this.queue.advance(delta);
+  }
+
+  private startSleep(minutes: number, mode: SleepMode): void {
+    if (!this.sleep.start(minutes, mode)) return;
+    this.updateSettings({ sleepMinutes: minutes, sleepMode: mode });
+    this.sleepTick ??= window.setInterval(() => {
+      this.observeSleep(this.engine.snapshot);
+      this.render();
+    }, 1000);
+  }
+
+  private stopSleepTick(): void {
+    clearInterval(this.sleepTick);
+    this.sleepTick = undefined;
+  }
+
+  private cancelSleep(): void {
+    this.sleep.clear();
+    this.stopSleepTick();
+    this.render();
+  }
+
+  private beforeManualPlayback(): void {
+    this.observeSleep(this.engine.snapshot);
+    if (!this.sleep.allowsAutomatic) this.cancelSleep();
+  }
+
+  private observeSleep(value: Playback): boolean {
+    const pause = this.sleep.observe(value);
+    if (!this.sleep.counting && this.sleepTick !== undefined) this.stopSleepTick();
+    if (pause) this.queue.pause();
+    return pause;
   }
 
   private updateSettings(change: Partial<Settings>): void {
