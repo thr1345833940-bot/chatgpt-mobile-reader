@@ -1,0 +1,23 @@
+{
+  "name": "chatgpt-mobile-reader",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=24" },
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "node scripts/build.mjs --watch",
+    "typecheck": "tsc -p tsconfig.json",
+    "test:unit": "node --test tests/*.test.ts",
+    "test:browser": "pnpm build && playwright test",
+    "check": "pnpm typecheck && pnpm test:unit && pnpm test:browser"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.62.1",
+    "@types/node": "24.10.1",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}
