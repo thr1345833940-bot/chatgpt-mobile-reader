@@ -1,6 +1,7 @@
 import { MAX_SLEEP_MINUTES, validSleepMinutes, type SleepMode, type SleepView } from '../audio/sleep.ts';
 import { isLocale, languageNames, translator, type LanguagePreference, type Locale, type MessageKey, type Translate } from '../i18n/index.ts';
 import type { Playback } from '../audio/engine.ts';
+import type { NavigationTarget } from '../chatgpt/navigation.ts';
 import type { Row } from '../chatgpt/index.ts';
 import { timeLabel } from '../reading/inbox.ts';
 import { FONT_SCALES, RATES, type InboxItem, type Settings } from '../reading/storage.ts';
@@ -30,6 +31,8 @@ interface Actions {
   jump(row: Row): void;
   play(row: Row): void;
   scan(): void;
+  navigate(target: NavigationTarget): void;
+  stopNavigation(): void;
   openItem(item: InboxItem, play: boolean): void;
   note(item: InboxItem, note: string): void;
   remove(ids: string[]): void;
@@ -54,6 +57,7 @@ export interface View {
   browsing?: string;
   complete: boolean;
   scanning: boolean;
+  navigating?: NavigationTarget;
   items: InboxItem[];
   storageAvailable: boolean;
 }
@@ -106,6 +110,7 @@ export class MobileUI {
   private toc!: HTMLElement;
   private inbox!: HTMLElement;
   private sheetTitle!: HTMLElement;
+  private navigationOpen = false;
   private closeButton!: HTMLButtonElement;
   private bodyStatus!: HTMLElement;
   private selectionBar!: HTMLElement;
@@ -163,7 +168,7 @@ export class MobileUI {
     const progress = element('div', 'progress-mini');
     progress.setAttribute('aria-hidden', 'true');
     progress.append(element('span'));
-    bar.append(expanded, compactRow, progress);
+    bar.append(expanded, this.makeNavigation(), compactRow, progress);
 
     const sheet = element('dialog', 'sheet');
     sheet.setAttribute('aria-labelledby', 'sheet-title');
@@ -200,11 +205,24 @@ export class MobileUI {
     title.addEventListener('click', () => {
       this.expanded.hidden = !this.expanded.hidden;
       title.setAttribute('aria-expanded', String(!this.expanded.hidden));
+      if (this.expanded.hidden) this.navigationOpen = false;
+      this.renderNavigation(this.view?.navigating);
       this.layout(this.composer);
     });
     const compact = this.read('.compact');
     const toggle = button('▶', this.actions.toggle, 'main-play primary');
-    compact.append(toggle, button('', () => this.open('toc'), 'entry toc-button'),
+    const navigationToggle = button('', () => {
+      if (!this.expanded.hidden) {
+        this.expanded.hidden = true;
+        title.setAttribute('aria-expanded', 'false');
+        this.navigationOpen = false;
+      } else this.navigationOpen = !this.navigationOpen;
+      this.renderNavigation(this.view?.navigating);
+      this.layout(this.composer);
+    }, 'entry navigation-toggle');
+    navigationToggle.setAttribute('aria-controls', 'reader-navigation');
+    navigationToggle.setAttribute('aria-expanded', 'false');
+    compact.append(toggle, navigationToggle, button('', () => this.open('toc'), 'entry toc-button'),
       button(this.t('inbox'), () => this.open('inbox'), 'entry inbox-button'));
 
     const transport = this.read('.transport');
@@ -298,6 +316,32 @@ export class MobileUI {
     document.body.append(this.host);
   }
 
+  private makeNavigation(): HTMLElement {
+    const nav = element('div', 'reading-navigation');
+    nav.id = 'reader-navigation';
+    nav.hidden = true;
+    const controls = element('div', 'navigation-actions');
+    const targets: NavigationTarget[] = ['start', 'previous', 'next', 'end'];
+    for (const target of targets) controls.append(button('', () => this.actions.navigate(target), `jump-${target}`));
+    const progress = element('div', 'navigation-progress');
+    progress.hidden = true;
+    progress.append(statusElement('navigation-status'),
+      button('', () => this.actions.stopNavigation(), 'stop-navigation'));
+    nav.append(controls, progress);
+    return nav;
+  }
+
+  private renderNavigation(target?: NavigationTarget): void {
+    const open = this.navigationOpen || !this.expanded.hidden || target !== undefined;
+    this.read('.reading-navigation').hidden = !open;
+    this.read('.navigation-toggle').setAttribute('aria-expanded', String(open));
+    this.read('.navigation-progress').hidden = !target;
+    if (target) {
+      const message = target === 'start' ? 'findingStart' : target === 'end' ? 'findingEnd' : 'findingQuestion';
+      text(this.read('.navigation-status'), this.t(message));
+    }
+  }
+
   private makeSleepControls(): HTMLDetailsElement {
     const details = element('details', 'sleep-timer');
     const summary = element('summary');
@@ -354,6 +398,8 @@ export class MobileUI {
     this.host.lang = this.locale;
     const labels: Record<string, MessageKey> = {
       '.toc-button': 'toc', '.previous': 'previous', '.next': 'next',
+      '.navigation-toggle': 'navigation', '.jump-start': 'threadStart', '.jump-end': 'threadEnd',
+      '.jump-previous': 'questionPrevious', '.jump-next': 'questionNext', '.stop-navigation': 'stopNavigation',
       '.back10': 'backTen', '.ahead10': 'forwardTen', '.mark': 'mark',
       '.download': 'download', '.debug-label': 'debug', '.save-selection': 'saveSelection',
       '.language-label': 'language', '.font-label': 'fontScale',
@@ -482,6 +528,7 @@ export class MobileUI {
     const mode = this.read('.mode');
     mode.setAttribute('aria-pressed', String(view.settings.continuous));
     text(mode, view.settings.continuous ? this.t('continuous') : this.t('single'));
+    this.renderNavigation(view.navigating);
     if (this.panel === 'toc') this.renderToc(view);
     if (this.panel === 'inbox') this.renderInbox(view);
   }
@@ -571,7 +618,7 @@ export class MobileUI {
       : this.t('partialCount', { count: view.rows.length });
     text(this.read('.scope span', this.toc), summary);
     const scan = this.read<HTMLButtonElement>('.scan', this.toc);
-    scan.hidden = view.complete;
+    scan.hidden = view.complete && !view.scanning;
     text(scan, view.scanning ? this.t('stopLoading') : this.t('loadOlder'));
     if (view.rows !== this.rowSource) {
       this.rowSource = view.rows;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Mobile Reader
 // @namespace    chatgpt-mobile-reader
-// @version      0.3.0
+// @version      0.4.0
 // @description  A mobile-first reader for ChatGPT with native audio, continuous playback, conversation navigation, and a reading inbox.
 // @description:zh-CN ChatGPT 原生朗读、连续播放、对话目录和阅读暂存
 // @description:zh-TW ChatGPT 原生朗讀、連續播放、對話目錄和閱讀暫存
@@ -68,6 +68,75 @@ SOFTWARE.
 */
 "use strict";
 (() => {
+  // src/chatgpt/windows.ts
+  var MAX_WINDOWS = 8;
+  var MAX_TURNS = 4e3;
+  function turnReplaced(before, after) {
+    if (before.key !== after.key) return true;
+    if (before.user && after.user && (before.user.id !== after.user.id || before.user.text !== after.user.text)) return true;
+    if (!before.answer || !after.answer) return false;
+    if (before.answer.id !== after.answer.id) return true;
+    return before.answer.state === "ready" && after.answer.state === "ready" && before.answer.text !== after.answer.text;
+  }
+  function keepObservedMessages(before, after) {
+    if (!before || turnReplaced(before, after)) return after;
+    return { ...after, user: after.user ?? before.user, answer: after.answer ?? before.answer };
+  }
+  function merge(previous, next, offset) {
+    let conflict = -1;
+    for (let index = Math.max(0, offset); index < Math.min(previous.length, offset + next.length); index++) {
+      if (turnReplaced(previous[index], next[index - offset])) {
+        conflict = index;
+        break;
+      }
+    }
+    const prefix = offset > 0 ? previous.slice(0, offset) : [];
+    const suffix = conflict < 0 ? previous.slice(offset + next.length) : [];
+    const overlap = next.map((turn, index) => {
+      const position = index + offset;
+      return conflict >= 0 && position >= conflict ? turn : keepObservedMessages(previous[position], turn);
+    });
+    return { turns: [...prefix, ...overlap, ...suffix], discarded: conflict < 0 ? [] : previous.slice(conflict) };
+  }
+  var ObservedWindows = class {
+    windows = [];
+    current = [];
+    clear() {
+      this.windows = [];
+      this.current = [];
+    }
+    observe(turns) {
+      if (!turns.length) return [];
+      let current = turns;
+      const remaining = [...this.windows];
+      let discarded = [];
+      while (remaining.length) {
+        const positions = new Map(current.map((turn, index2) => [turn.key, index2]));
+        const index = remaining.findIndex((window2) => window2.some((turn) => positions.has(turn.key)));
+        if (index < 0) break;
+        const [previous] = remaining.splice(index, 1);
+        const common = previous.findIndex((turn) => positions.has(turn.key));
+        const offset = common - positions.get(previous[common].key);
+        const result = merge(previous, current, offset);
+        current = result.turns;
+        if (result.discarded.length) {
+          discarded = [...result.discarded, ...remaining.flat()];
+          remaining.length = 0;
+        }
+      }
+      if (current.length > MAX_TURNS) {
+        const start = Math.max(0, Math.min(
+          current.length - MAX_TURNS,
+          current.findIndex((turn) => turn.key === turns[0].key) - Math.floor(MAX_TURNS / 2)
+        ));
+        current = current.slice(start, start + MAX_TURNS);
+      }
+      this.windows = [...remaining.slice(1 - MAX_WINDOWS), current];
+      this.current = current;
+      return discarded;
+    }
+  };
+
   // src/chatgpt/index.ts
   function record(value) {
     return value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
@@ -76,11 +145,81 @@ SOFTWARE.
     const clean = text2.replace(/\s+/g, " ").trim();
     return clean.length > 130 ? clean.slice(0, 129) + "…" : clean;
   }
+  function visibleMessage(message, id) {
+    const role = record(message?.author)?.role;
+    const metadata = record(message?.metadata);
+    if (role !== "user" && role !== "assistant" || metadata?.is_visually_hidden_from_conversation || metadata?.is_user_system_message || message?.recipient && message.recipient !== "all" || message?.channel && message.channel !== "final") return;
+    const parts = record(message?.content)?.parts;
+    let sample = "";
+    if (Array.isArray(parts)) {
+      for (const part of parts) {
+        if (typeof part === "string") sample += part.slice(0, 650 - sample.length) + " ";
+        if (sample.length >= 650) break;
+      }
+    }
+    const text2 = summarize(sample);
+    if (role === "assistant" && !text2) return;
+    const status = message?.status;
+    const state = status === "in_progress" || status === "streaming" ? "generating" : status === "failed" || status === "cancelled" ? "unavailable" : "ready";
+    return { id, nativeId: id, text: text2, role, state };
+  }
+  function parseMessagePage(value, before) {
+    const wrapper = record(value);
+    const page2 = record(wrapper?.data) ?? wrapper;
+    if (!Array.isArray(page2?.messages) || page2.messages.length > 6e3) return;
+    const info = record(page2.page_info ?? page2.pageInfo);
+    if (!info) return;
+    const hasEarlier = info.has_previous_page ?? info.hasPreviousPage;
+    const cursor = info.start_cursor ?? info.startCursor;
+    const earlier = hasEarlier === false ? null : hasEarlier === true && typeof cursor === "string" && cursor && cursor !== before ? cursor : void 0;
+    const entries = page2.messages.flatMap((raw) => {
+      const message = record(raw);
+      if (typeof message?.id !== "string" || !message.id) return [];
+      const parsed = visibleMessage(message, message.id);
+      return parsed ? [{ parsed, time: message.create_time }] : [];
+    });
+    if (entries.every((entry) => typeof entry.time === "number" && Number.isFinite(entry.time))) {
+      entries.sort((a, b) => Number(a.time) - Number(b.time));
+    }
+    return { before, earlier, messages: entries.map((entry) => entry.parsed) };
+  }
+  function nativePath(branch, complete) {
+    return { branch, positions: new Map(branch.map((message, index) => [message.id, index])), complete };
+  }
+  function joinMessagePages(pages) {
+    const chain = [];
+    const visited = /* @__PURE__ */ new Set();
+    let cursor = null;
+    let complete = false;
+    while (!visited.has(cursor)) {
+      visited.add(cursor);
+      const page2 = pages.get(cursor);
+      if (!page2) break;
+      chain.push(page2);
+      if (page2.earlier === null) {
+        complete = true;
+        break;
+      }
+      if (page2.earlier === void 0) break;
+      cursor = page2.earlier;
+    }
+    const branch = [];
+    const ids = /* @__PURE__ */ new Set();
+    for (const page2 of chain.reverse()) {
+      for (const message of page2.messages) {
+        if (ids.has(message.id)) continue;
+        ids.add(message.id);
+        branch.push(message);
+        if (branch.length >= 12e3) return nativePath(branch, false);
+      }
+    }
+    return branch.length ? nativePath(branch, complete) : void 0;
+  }
   function parseBranch(value) {
     const envelope = record(value);
     const graph = record(envelope?.data) ?? record(envelope?.conversation) ?? envelope;
     const mapping = record(graph?.mapping);
-    const current = graph?.current_node ?? graph?.currentNode;
+    const current = graph?.current_node ?? graph?.currentNode ?? graph?.current_node_id;
     if (!mapping || typeof current !== "string") return;
     const branch = [];
     const seen = /* @__PURE__ */ new Set();
@@ -91,24 +230,8 @@ SOFTWARE.
       const node = record(mapping[key]);
       if (!node || node.parent !== null && typeof node.parent !== "string") return;
       const message = record(node.message);
-      const role = record(message?.author)?.role;
-      const hidden = record(message?.metadata)?.is_visually_hidden_from_conversation;
-      const content = record(message?.content);
-      let sample = "";
-      if (Array.isArray(content?.parts)) {
-        for (const part of content.parts) {
-          if (typeof part === "string") sample += part.slice(0, 650 - sample.length) + " ";
-          if (sample.length >= 650) break;
-        }
-      }
-      const text2 = summarize(sample);
-      const display = !hidden && (!message?.recipient || message.recipient === "all") && (!message?.channel || message.channel === "final");
-      if (display && (role === "user" || role === "assistant" && text2)) {
-        const id = typeof message?.id === "string" ? message.id : key;
-        const status = message?.status;
-        const state = status === "in_progress" || status === "streaming" ? "generating" : status === "failed" || status === "cancelled" ? "unavailable" : "ready";
-        branch.push({ id, nativeId: id, text: text2, role, state });
-      }
+      const parsed = visibleMessage(message, typeof message?.id === "string" ? message.id : key);
+      if (parsed) branch.push(parsed);
       key = node.parent;
     }
     return branch.reverse();
@@ -165,17 +288,12 @@ SOFTWARE.
     }
     return rows;
   }
-  function changed(before, after) {
-    if (before.key !== after.key) return true;
-    if (before.user && after.user && (before.user.id !== after.user.id || before.user.text !== after.user.text)) return true;
-    if (!before.answer || !after.answer) return Boolean(before.answer && after.user);
-    if (before.answer.id !== after.answer.id) return true;
-    return before.answer.state === "ready" && after.answer.state === "ready" && before.answer.text !== after.answer.text;
-  }
   var ConversationIndex = class {
     observed = /* @__PURE__ */ new Map();
-    branch;
-    graphPositions;
+    windows = new ObservedWindows();
+    graph;
+    pages = /* @__PURE__ */ new Map();
+    paged;
     invalid = /* @__PURE__ */ new Map();
     lastConfirmed;
     revision = 0;
@@ -184,7 +302,8 @@ SOFTWARE.
     busy = false;
     reset() {
       this.observed.clear();
-      this.branch = this.graphPositions = void 0;
+      this.windows.clear();
+      this.dropNativeHistory();
       this.invalid.clear();
       this.lastConfirmed = void 0;
       this.revision = 0;
@@ -192,57 +311,90 @@ SOFTWARE.
       this.complete = this.busy = false;
     }
     offer(branch) {
-      this.branch = branch;
-      this.graphPositions = new Map(branch.map((message, index) => [message.id, index]));
+      this.graph = nativePath(branch, true);
+    }
+    offerPage(page2) {
+      this.pages.set(page2.before, page2);
+      if (this.pages.size > 64) {
+        const oldestRequest = [...this.pages.keys()].find((cursor) => cursor !== null);
+        if (oldestRequest !== void 0) this.pages.delete(oldestRequest);
+      }
+      this.paged = joinMessagePages(this.pages);
+    }
+    dropNativeHistory() {
+      this.graph = this.paged = void 0;
+      this.pages.clear();
+    }
+    invalidate(removed, visible) {
+      this.revision++;
+      const visibleById = new Map(visible.map((message) => [message.id, message]));
+      for (const old of removed) {
+        const current = old.answer && visibleById.get(old.answer.id);
+        if (old.answer && (!current || old.answer.state === "ready" && old.answer.text !== current.text)) {
+          this.invalid.set(old.answer.id, this.revision);
+          if (old.answer.id === this.lastConfirmed) this.lastConfirmed = void 0;
+        }
+      }
+      while (this.invalid.size > 4e3) this.invalid.delete(this.invalid.keys().next().value);
+      this.dropNativeHistory();
     }
     update(turns, busy, newest) {
       this.busy = busy;
       const visible = turns.flatMap((turn) => [turn.user, turn.answer].filter((item) => Boolean(item)));
       const ids = new Set(visible.map((message) => message.id));
-      const ordered = turns.every((turn, index) => turn.order !== void 0 && (index === 0 || turn.order > turns[index - 1].order));
+      const ordered = turns.length > 0 && turns.every((turn, index) => turn.order !== void 0 && (index === 0 || turn.order > turns[index - 1].order));
       if (ordered) {
         const changedAt = turns.find((turn) => {
           const previous = this.observed.get(turn.order);
-          return previous && changed(previous, turn);
+          return previous && turnReplaced(previous, turn);
         })?.order;
         if (changedAt !== void 0) {
-          this.revision++;
           const stillMounted = new Set(turns.map((turn) => turn.order));
-          const visibleById = new Map(visible.map((message) => [message.id, message]));
+          const replaced = [];
           for (const [position, old] of this.observed) {
             if (position < changedAt) continue;
-            const current = old.answer && visibleById.get(old.answer.id);
-            if (old.answer && (!current || old.answer.state === "ready" && old.answer.text !== current.text)) {
-              this.invalid.set(old.answer.id, this.revision);
-              if (old.answer.id === this.lastConfirmed) this.lastConfirmed = void 0;
-            }
+            replaced.push(old);
             if (!stillMounted.has(position)) this.observed.delete(position);
           }
-          this.branch = this.graphPositions = void 0;
+          this.invalidate(replaced, visible);
         }
-        for (const turn of turns) this.observed.set(turn.order, turn);
+        for (const turn of turns) {
+          const position = turn.order;
+          const old = changedAt !== void 0 && position >= changedAt ? void 0 : this.observed.get(position);
+          this.observed.set(position, keepObservedMessages(old, turn));
+        }
         while (this.observed.size > 4e3) this.observed.delete(this.observed.keys().next().value);
-        while (this.invalid.size > 4e3) this.invalid.delete(this.invalid.keys().next().value);
+      } else if (turns.length) {
+        const discarded = this.windows.observe(turns);
+        if (discarded.length) this.invalidate(discarded, visible);
       }
-      if (newest && !busy && turns.length) this.lastConfirmed = [...turns].reverse().find((turn) => turn.answer)?.answer?.id;
-      const positions = this.graphPositions;
-      const matches = visible.map((message) => positions?.get(message.nativeId ?? message.id) ?? -1);
-      const aligned = matches.length > 0 && matches.every((position, index) => position >= 0 && (index === 0 || position > matches[index - 1]));
-      if (positions && visible.some((message, index) => message.nativeId && matches[index] < 0)) {
-        this.branch = this.graphPositions = void 0;
+      if (!visible.length) return;
+      if (newest && !busy) this.lastConfirmed = [...turns].reverse().find((turn) => turn.answer)?.answer?.id;
+      const source = ordered ? [...this.observed.values()].sort((first, second) => first.order - second.order) : this.windows.current;
+      if (this.graph && visible.some((message) => message.nativeId && !this.graph?.positions.has(message.nativeId))) {
+        this.graph = void 0;
       }
-      this.complete = Boolean(this.branch && aligned && !busy);
-      if (this.complete && this.branch) {
+      const path = [this.graph, this.paged].find((candidate) => {
+        if (!candidate) return false;
+        let previous = -1;
+        return visible.every((message) => {
+          const position = candidate.positions.get(message.nativeId ?? message.id);
+          if (position === void 0 || position <= previous) return false;
+          previous = position;
+          return true;
+        });
+      });
+      this.complete = Boolean(path?.complete && !busy);
+      if (path && !busy && (path.complete || source.every((turn) => [turn.user, turn.answer].every((message) => !message || path.positions.has(message.nativeId ?? message.id))))) {
         const byId = new Map(visible.map((message) => [message.id, message]));
-        const path = this.branch.map((message, order) => ({
+        const pathTurns = path.branch.map((message, order) => ({
           key: message.id,
           order,
           [message.role === "user" ? "user" : "answer"]: byId.get(message.id) ?? message
         }));
-        this.rows = addRows(path, ids, busy);
+        this.rows = addRows(pathTurns, ids, busy);
         return;
       }
-      const source = ordered && this.observed.size ? [...this.observed.values()].sort((first, second) => first.order - second.order) : turns;
       this.rows = addRows(source, ids, busy);
     }
     get(id) {
@@ -376,10 +528,17 @@ SOFTWARE.
           }
           return capture.fetchSpeech(input, init, ticket, (value, options) => nativeFetch.call(this, value, options));
         }
-        const historyId = url.origin === location.origin ? url.pathname.match(/^\/backend-api\/conversation\/([\w-]+)\/?$/)?.[1] : void 0;
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        const history2 = url.origin === location.origin && method.toUpperCase() === "GET";
+        const graph = history2 && url.pathname.match(/^\/backend-api\/conversation\/([\w-]+)\/?$/)?.[1];
+        const paged = history2 && !url.searchParams.has("after") && url.pathname.match(/^\/backend-api\/conversations\/([\w-]+)\/messages\/?$/)?.[1];
         const response = nativeFetch.call(this, input, init);
-        if (historyId) void response.then((value) => capture.readHistory(historyId, value)).catch(() => {
-        });
+        const historyId = graph || paged;
+        if (historyId) {
+          const before = graph ? void 0 : url.searchParams.get("before");
+          void response.then((value) => capture.readHistory(historyId, value, before)).catch(() => {
+          });
+        }
         return response;
       };
       const create = URL.createObjectURL;
@@ -633,26 +792,34 @@ SOFTWARE.
       this.resolving.set(audio, play);
       return play;
     }
-    async readHistory(id, response) {
+    async readHistory(id, response, before) {
       if (!response.ok || !/json/i.test(response.headers.get("content-type") ?? "") || !response.body) return;
-      this.historyJobs.get(id)?.abort();
-      for (const [other, job] of this.historyJobs) {
-        if (other !== id) {
-          job.abort();
-          this.historyJobs.delete(other);
-        }
-      }
+      const key = JSON.stringify([id, before === void 0 ? "graph" : "page", before]);
+      this.historyJobs.get(key)?.abort();
+      this.historyJobs.delete(key);
       const controller = new AbortController();
-      this.historyJobs.set(id, controller);
+      this.historyJobs.set(key, controller);
+      while (this.historyJobs.size > 6) {
+        const oldest = this.historyJobs.keys().next().value;
+        this.historyJobs.get(oldest)?.abort();
+        this.historyJobs.delete(oldest);
+      }
       const timeout = window.setTimeout(() => controller.abort(), 9e3);
       try {
         const blob = await readBody(response.clone(), HISTORY_LIMIT, controller.signal);
-        const branch = parseBranch(JSON.parse(await blob.text()));
-        if (branch?.length && !controller.signal.aborted) this.hooks.history(id, branch);
+        const json = JSON.parse(await blob.text());
+        if (controller.signal.aborted) return;
+        if (before === void 0) {
+          const branch = parseBranch(json);
+          if (branch?.length) this.hooks.history(id, { kind: "branch", branch });
+        } else {
+          const page2 = parseMessagePage(json, before);
+          if (page2) this.hooks.history(id, { kind: "page", page: page2 });
+        }
       } catch {
       } finally {
         clearTimeout(timeout);
-        if (this.historyJobs.get(id) === controller) this.historyJobs.delete(id);
+        if (this.historyJobs.get(key) === controller) this.historyJobs.delete(key);
       }
     }
   };
@@ -775,9 +942,9 @@ SOFTWARE.
     rate = 1;
     phase = "idle";
     fault;
-    constructor(capture, changed2) {
+    constructor(capture, changed) {
       this.capture = capture;
-      this.changed = changed2;
+      this.changed = changed;
     }
     get snapshot() {
       const session = this.session;
@@ -1296,7 +1463,7 @@ SOFTWARE.
         }
         this.notice = "locating";
         this.publish();
-        const found = await this.adapter.locate(intent.id, controller.signal, () => this.relative(intent.id));
+        const found = await this.adapter.navigation.locate(intent.id, controller.signal, () => this.relative(intent.id), () => this.options.sync());
         if (controller.signal.aborted) return;
         if (!found) {
           this.notice = "missing";
@@ -1507,6 +1674,215 @@ SOFTWARE.
     }
   };
 
+  // src/chatgpt/navigation.ts
+  var POSITION_MARGIN = 18;
+  var STEP_DELAY = 90;
+  var OLDER_SETTLE = 3600;
+  var NEWER_SETTLE = 320;
+  var NAVIGATION_BUDGET = 55e3;
+  function scrollPosition(element2) {
+    const reverse = getComputedStyle(element2).flexDirection === "column-reverse";
+    const height = element2.clientHeight;
+    const max = Math.max(0, element2.scrollHeight - height);
+    const logical = Math.max(0, Math.min(max, reverse ? max + element2.scrollTop : element2.scrollTop));
+    const top = element2 === document.scrollingElement ? 0 : element2.getBoundingClientRect().top + element2.clientTop;
+    return { element: element2, reverse, max, logical, top, height };
+  }
+  function scrollToLogical({ element: element2, reverse, max }, value) {
+    element2.scrollTo({ top: Math.max(0, Math.min(max, value)) - (reverse ? max : 0), behavior: "instant" });
+  }
+  function wait(ms, signal) {
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(done, ms);
+      function done() {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      }
+      signal.addEventListener("abort", done, { once: true });
+    });
+  }
+  function atEdge(position, direction) {
+    return direction < 0 ? position.logical <= 2 : position.max - position.logical <= 2;
+  }
+  function stride(position) {
+    return Math.max(1, position.height * 0.8);
+  }
+  function windowChanged(before, after) {
+    return before.key !== after.key || Math.abs(before.position.max - after.position.max) > 2;
+  }
+  var ConversationNavigation = class {
+    source;
+    focus;
+    constructor(source) {
+      this.source = source;
+    }
+    clearFocus() {
+      this.focus = void 0;
+    }
+    frame(element2) {
+      const position = this.source.viewport();
+      if (!position || position.height < 1 || element2 && position.element !== element2) return;
+      return { position, key: this.source.windowKey() };
+    }
+    async materialize(element2, signal, sample) {
+      let frame;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await wait(STEP_DELAY, signal);
+        if (signal.aborted) return;
+        sample();
+        frame = this.frame(element2);
+        if (!frame || this.source.coversViewport(frame.position)) return frame;
+      }
+      return frame;
+    }
+    async go(target, signal, sample, knownEdge) {
+      const deadline = performance.now() + NAVIGATION_BUDGET;
+      if (target === "previous" || target === "next") {
+        return this.adjacent(target === "previous" ? -1 : 1, deadline, signal, sample);
+      }
+      this.clearFocus();
+      const reached = await this.holdEdge(target === "start" ? -1 : 1, deadline, signal, sample, knownEdge);
+      return reached && this.source.windowKey() ? "edge" : "incomplete";
+    }
+    async adjacent(direction, deadline, signal, sample) {
+      let frame = this.frame();
+      if (!frame || signal.aborted) return "incomplete";
+      const element2 = frame.position.element;
+      const focus = this.focus;
+      const focused = focus?.element === element2 && Math.abs(focus.logical - frame.position.logical) < 3 ? this.source.body(focus.id) : void 0;
+      const origin = focused?.getBoundingClientRect().top ?? frame.position.top + POSITION_MARGIN;
+      const exclude = new Set(this.source.prompts().filter((prompt) => (prompt.body.getBoundingClientRect().top - origin) * direction <= 6).map((prompt) => prompt.id));
+      this.clearFocus();
+      let lastChange = performance.now();
+      while (!signal.aborted && performance.now() < deadline) {
+        const before = frame;
+        const { position } = before;
+        const candidate = this.promptInView(position, direction, exclude);
+        if (candidate) {
+          const offset = candidate.body.getBoundingClientRect().top - position.top;
+          scrollToLogical(position, position.logical + offset - POSITION_MARGIN);
+          const final = this.source.viewport();
+          if (final) this.focus = { id: candidate.id, element: element2, logical: final.logical };
+          return "found";
+        }
+        const edge = atEdge(position, direction);
+        if (edge && performance.now() - lastChange >= (direction < 0 ? OLDER_SETTLE : NEWER_SETTLE)) return "edge";
+        scrollToLogical(position, position.logical + direction * stride(position));
+        const observed = await this.materialize(element2, signal, sample);
+        if (!observed) break;
+        const growth = observed.position.max - position.max;
+        if (direction < 0 && edge && growth > stride(position) && atEdge(observed.position, direction)) {
+          scrollToLogical(observed.position, growth);
+          const anchored = await this.materialize(element2, signal, sample);
+          if (!anchored) break;
+          frame = anchored;
+        } else frame = observed;
+        if (!edge || windowChanged(before, frame) || growth > 2 || Math.abs(frame.position.logical - position.logical) > 2) lastChange = performance.now();
+      }
+      return "incomplete";
+    }
+    promptInView(position, direction, excluded) {
+      let nearest;
+      let best = Infinity;
+      for (const prompt of this.source.prompts()) {
+        if (excluded.has(prompt.id)) continue;
+        const top = prompt.body.getBoundingClientRect().top - position.top;
+        if (top < -2 || top >= position.height) continue;
+        if (top * direction < best) {
+          best = top * direction;
+          nearest = prompt;
+        }
+      }
+      return nearest;
+    }
+    /** Stay at the native edge until prepends stop. Native scroll anchoring can move the edge. */
+    async holdEdge(direction, deadline, signal, sample, stop) {
+      let frame = this.frame();
+      if (!frame) return false;
+      const element2 = frame.position.element;
+      let lastChange = performance.now();
+      while (!signal.aborted && performance.now() < deadline) {
+        const { position } = frame;
+        if (atEdge(position, direction) && (stop() || performance.now() - lastChange >= (direction < 0 ? OLDER_SETTLE : NEWER_SETTLE))) return true;
+        scrollToLogical(position, direction < 0 ? 0 : position.max);
+        await wait(STEP_DELAY, signal);
+        if (signal.aborted) break;
+        sample();
+        const next = this.frame(element2);
+        if (!next) return false;
+        if (!atEdge(position, direction) || windowChanged(frame, next)) lastChange = performance.now();
+        frame = next;
+      }
+      return false;
+    }
+    async locate(id, signal, relative, sample, budget = NAVIGATION_BUDGET) {
+      if (signal.aborted) return false;
+      if (this.source.body(id)) return true;
+      let frame = this.frame();
+      if (!frame) return false;
+      const element2 = frame.position.element;
+      const deadline = performance.now() + budget;
+      let fallback = -1;
+      let ratioUsed = false;
+      let stuckSince = performance.now();
+      while (!signal.aborted && performance.now() < deadline) {
+        if (this.source.body(id)) return true;
+        const { position } = frame;
+        const hint = relative();
+        const direction = hint.direction < 0 ? -1 : hint.direction > 0 ? 1 : fallback;
+        if (!ratioUsed && hint.ratio !== void 0) {
+          ratioUsed = true;
+          scrollToLogical(position, position.max * hint.ratio);
+        } else if (atEdge(position, direction) && performance.now() - stuckSince >= (direction < 0 ? OLDER_SETTLE : NEWER_SETTLE)) {
+          if (hint.direction || fallback > 0) break;
+          fallback = 1;
+          stuckSince = performance.now();
+          continue;
+        } else scrollToLogical(position, position.logical + direction * stride(position));
+        const next = await this.materialize(element2, signal, sample);
+        if (!next) return false;
+        if (windowChanged(frame, next) || Math.abs(position.logical - next.position.logical) > 2) stuckSince = performance.now();
+        frame = next;
+      }
+      return !signal.aborted && Boolean(this.source.body(id));
+    }
+    /** Materialize earlier pages, then sample overlapping viewports and put the reader back. */
+    async scan(anchor, signal, sample, complete, relative) {
+      const start = this.frame();
+      if (!start || signal.aborted) return;
+      this.clearFocus();
+      const element2 = start.position.element;
+      const anchorTop = anchor ? this.source.body(anchor)?.getBoundingClientRect().top : void 0;
+      const distanceFromEnd = start.position.max - start.position.logical;
+      const deadline = performance.now() + NAVIGATION_BUDGET;
+      const oldest = await this.holdEdge(-1, deadline, signal, sample, complete);
+      if (signal.aborted) return;
+      let frame = this.frame(element2);
+      let stalled = 0;
+      while (frame && oldest && !signal.aborted && !complete() && performance.now() < deadline) {
+        const { position } = frame;
+        if (atEdge(position, 1) || stalled >= 3) break;
+        scrollToLogical(position, position.logical + stride(position));
+        const next = await this.materialize(element2, signal, sample);
+        if (!next) return;
+        stalled = !windowChanged(frame, next) && Math.abs(next.position.logical - position.logical) < 2 ? stalled + 1 : 0;
+        frame = next;
+      }
+      if (!frame || signal.aborted) return;
+      scrollToLogical(frame.position, frame.position.max - distanceFromEnd);
+      if (!await this.materialize(element2, signal, sample)) return;
+      if (anchor === void 0 || anchorTop === void 0) return;
+      if (!await this.locate(anchor, signal, () => relative(anchor), sample, 4e3)) return;
+      const restored = this.frame(element2);
+      const body = this.source.body(anchor);
+      if (restored && body) {
+        scrollToLogical(restored.position, restored.position.logical + body.getBoundingClientRect().top - anchorTop);
+      }
+    }
+  };
+
   // src/chatgpt/site.ts
   var TURN = '[data-turn-key], [data-testid^="conversation-turn-"], [data-turn-id]';
   var USER = '[data-user-message-bubble], [data-message-author-role="user"]';
@@ -1575,31 +1951,9 @@ SOFTWARE.
   }
   function orderFor(shell) {
     const explicit = shell.dataset.turnIndex;
-    const key = shell.querySelector(`[${SEARCH_UNIT}]`)?.getAttribute(SEARCH_UNIT) ?? "";
-    const ordinal = explicit ?? key.match(/(?:^|-)turn-(\d+)/)?.[1] ?? shell.dataset.testid?.match(/^conversation-turn-(\d+)$/)?.[1];
+    const ordinal = explicit ?? shell.dataset.testid?.match(/^conversation-turn-(\d+)$/)?.[1];
     if (ordinal != null && /^\d+$/.test(ordinal)) return Number(ordinal);
     return void 0;
-  }
-  function scrollPosition(element2) {
-    const reverse = getComputedStyle(element2).flexDirection === "column-reverse";
-    const max = Math.max(0, element2.scrollHeight - element2.clientHeight);
-    const logical = Math.max(0, Math.min(max, reverse ? max + element2.scrollTop : element2.scrollTop));
-    return { element: element2, reverse, max, logical };
-  }
-  function scrollToLogical({ element: element2, reverse, max }, value) {
-    element2.scrollTop = Math.max(0, Math.min(max, value)) - (reverse ? max : 0);
-  }
-  function wait(ms, signal) {
-    if (signal.aborted) return Promise.resolve();
-    return new Promise((resolve) => {
-      const timer = window.setTimeout(done, ms);
-      function done() {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", done);
-        resolve();
-      }
-      signal.addEventListener("abort", done, { once: true });
-    });
   }
   var ChatGPTAdapter = class {
     current = conversationId();
@@ -1613,10 +1967,26 @@ SOFTWARE.
     observer;
     schedule;
     bodyDirty = /* @__PURE__ */ new WeakSet();
+    navigation = new ConversationNavigation({
+      viewport: () => this.scroller(),
+      body: (id) => this.body(id),
+      prompts: () => [...this.mounted.values()].filter((entry) => !this.answerIds.has(entry.id) && entry.body.isConnected).map(({ id, body }) => ({ id, body })),
+      coversViewport: (position) => {
+        const midpoint = position.top + position.height / 2;
+        return [...this.mounted.values()].some(({ shell }) => {
+          const box = shell.getBoundingClientRect();
+          return box.top <= midpoint && box.bottom >= midpoint;
+        });
+      },
+      windowKey: () => {
+        const keys = [...this.shellKeys];
+        return keys.length ? `${keys.length}:${keys[0]}:${keys.at(-1)}` : "";
+      }
+    });
     get id() {
       return this.current;
     }
-    watch(route, changed2) {
+    watch(route, changed) {
       let timer;
       const checkRoute = () => {
         const id = conversationId();
@@ -1625,6 +1995,7 @@ SOFTWARE.
         this.shellKeys = /* @__PURE__ */ new Set();
         this.current = id;
         this.root = void 0;
+        this.navigation.clearFocus();
         this.mounted.clear();
         this.menuOwner = void 0;
         route();
@@ -1634,7 +2005,7 @@ SOFTWARE.
         if (timer !== void 0) return;
         timer = window.setTimeout(() => {
           timer = void 0;
-          changed2();
+          changed();
         }, 95);
       };
       const adapter = this;
@@ -1840,43 +2211,6 @@ SOFTWARE.
       }
       const documentScroller = document.scrollingElement;
       if (documentScroller instanceof HTMLElement) return scrollPosition(documentScroller);
-    }
-    async locate(id, signal, relative) {
-      if (signal.aborted) return false;
-      const scroll = this.scroller();
-      if (!scroll) return this.isMounted(id);
-      let stuck = 0;
-      for (let attempt = 0; attempt < 64 && !signal.aborted; attempt++) {
-        if (this.isMounted(id)) return true;
-        const position = this.scroller();
-        if (!position || position.element !== scroll.element) return false;
-        const { direction, ratio } = relative();
-        const stride = Math.max(220, position.element.clientHeight * 0.88);
-        const next = attempt === 0 && ratio !== void 0 ? position.max * ratio : position.logical + (direction || (stuck >= 3 ? 1 : -1)) * stride;
-        scrollToLogical(position, next);
-        await wait(next <= 1 || next >= position.max - 1 ? 320 : 105, signal);
-        if (signal.aborted) return false;
-        const after = this.scroller();
-        stuck = after && Math.abs(position.logical - after.logical) < 2 && position.max === after.max ? stuck + 1 : 0;
-        if (stuck > 6) break;
-      }
-      return !signal.aborted && this.isMounted(id);
-    }
-    async loadOlder(signal) {
-      let stalled = 0;
-      for (let attempt = 0; attempt < 70 && !signal.aborted; attempt++) {
-        const position = this.scroller();
-        if (!position) return;
-        const before = this.members()[0];
-        const next = Math.max(0, position.logical - Math.max(220, position.element.clientHeight * 0.9));
-        scrollToLogical(position, next);
-        await wait(next === 0 ? 420 : 115, signal);
-        const after = this.scroller();
-        if (!after || position.element !== after.element) return;
-        if (next === 0 && after.max === position.max && before === this.members()[0]) stalled++;
-        else stalled = 0;
-        if (stalled >= 3) break;
-      }
     }
     editor() {
       return [...document.querySelectorAll(EDITOR)].filter(isVisible).at(-1);
@@ -2148,8 +2482,8 @@ ${text2}` : text2;
     findNext: "Find & resume",
     retryPosition: "Retry from position",
     close: "Close",
-    loadOlder: "Load older",
-    stopLoading: "Stop loading",
+    loadOlder: "Scan history",
+    stopLoading: "Stop scanning",
     playNear: "Read from near here",
     saveSelection: "Save selected text",
     branchCount: "Current branch · {count} turns",
@@ -2195,7 +2529,7 @@ ${text2}` : text2;
     buffering: "Buffering…",
     ended: "This response finished playing.",
     resumePrevious: "Resume from {time}",
-    historyUpdated: "Updated the indexed conversation history.",
+    historyUpdated: "Added conversation history from this scan.",
     locateSource: "Scrolling to find the source…",
     sourceMissing: "Source unavailable. Load older messages or switch back to the original branch.",
     quoteChanged: "Opened the original response. The selected text may have changed.",
@@ -2230,7 +2564,22 @@ ${text2}` : text2;
     timerInvalid: "Enter a whole number from 1 to 720.",
     timerRemaining: "Sleep timer {time}",
     timerFinishing: "Timer elapsed. Finishing this response.",
-    timerStopped: "Sleep timer stopped playback"
+    timerStopped: "Sleep timer stopped playback",
+    navigation: "Jump",
+    questionPrevious: "Prev question",
+    questionNext: "Next question",
+    threadStart: "Start",
+    threadEnd: "End",
+    stopNavigation: "Stop navigation",
+    findingQuestion: "Finding the adjacent question…",
+    findingStart: "Loading and moving to the start…",
+    findingEnd: "Moving to the end…",
+    reachedStart: "Reached the start of the conversation.",
+    reachedLoadedStart: "Reached the earliest content available now.",
+    reachedEnd: "Reached the end of the conversation.",
+    noPreviousQuestion: "No earlier question was found in the available history.",
+    noNextQuestion: "No later question was found in the available history.",
+    navigationIncomplete: "Navigation did not finish. You can try again."
   };
 
   // src/i18n/ja.ts
@@ -2269,8 +2618,8 @@ ${text2}` : text2;
     findNext: "探して再開",
     retryPosition: "同じ位置から再試行",
     close: "閉じる",
-    loadOlder: "過去の回答を読み込む",
-    stopLoading: "読み込みを止める",
+    loadOlder: "履歴をスキャン",
+    stopLoading: "スキャンを停止",
     playNear: "この付近から読み上げ",
     saveSelection: "選択した文章を保存",
     branchCount: "現在の分岐 · {count} 件",
@@ -2316,7 +2665,7 @@ ${text2}` : text2;
     buffering: "バッファリング中…",
     ended: "この回答の再生が終了しました。",
     resumePrevious: "前回の続き · {time}",
-    historyUpdated: "目次に表示する会話履歴を更新しました。",
+    historyUpdated: "今回読み込んだ履歴を目次に追加しました。",
     locateSource: "スクロールして元の文章を検索中…",
     sourceMissing: "元の文章が見つかりません。過去のメッセージを読み込むか、元の分岐に戻ってください。",
     quoteChanged: "元の回答を表示しました。選択した文章は変更された可能性があります。",
@@ -2351,7 +2700,22 @@ ${text2}` : text2;
     timerInvalid: "1～720 の整数を入力してください。",
     timerRemaining: "残り {time}",
     timerFinishing: "時間になりました。この回答の再生後に停止します。",
-    timerStopped: "タイマーで再生を停止しました"
+    timerStopped: "タイマーで再生を停止しました",
+    navigation: "移動",
+    questionPrevious: "前の質問",
+    questionNext: "次の質問",
+    threadStart: "先頭",
+    threadEnd: "末尾",
+    stopNavigation: "移動を停止",
+    findingQuestion: "隣の質問を検索中…",
+    findingStart: "会話の履歴を読み込み、先頭へ移動中…",
+    findingEnd: "末尾へ移動中…",
+    reachedStart: "会話の先頭に到達しました。",
+    reachedLoadedStart: "現在読み込める範囲の先頭に到達しました。",
+    reachedEnd: "会話の末尾に到達しました。",
+    noPreviousQuestion: "読み込める履歴に前の質問が見つかりませんでした。",
+    noNextQuestion: "読み込める履歴に次の質問が見つかりませんでした。",
+    navigationIncomplete: "移動が完了しませんでした。もう一度試せます。"
   };
 
   // src/i18n/zh-CN.ts
@@ -2390,8 +2754,8 @@ ${text2}` : text2;
     findNext: "查找并继续",
     retryPosition: "原位置重试",
     close: "关闭",
-    loadOlder: "加载更早",
-    stopLoading: "停止加载",
+    loadOlder: "扫描历史",
+    stopLoading: "停止扫描",
     playNear: "从此处附近朗读",
     saveSelection: "暂存选中文字",
     branchCount: "当前分支 · {count} 条问答",
@@ -2437,7 +2801,7 @@ ${text2}` : text2;
     buffering: "正在缓冲…",
     ended: "本条朗读结束。",
     resumePrevious: "继续上次播放 · {time}",
-    historyUpdated: "已更新目录中的可见历史。",
+    historyUpdated: "已把本次加载的历史加入目录。",
     locateSource: "正在滚动查找原文…",
     sourceMissing: "暂时找不到原文。请加载更早消息或切换回原来的分支。",
     quoteChanged: "已回到原回答，选区文字可能已修改。",
@@ -2472,7 +2836,22 @@ ${text2}` : text2;
     timerInvalid: "请输入 1 到 720 的整数。",
     timerRemaining: "定时剩余 {time}",
     timerFinishing: "定时已到，正在播完当前回复",
-    timerStopped: "定时已停止播放"
+    timerStopped: "定时已停止播放",
+    navigation: "定位",
+    questionPrevious: "上一问",
+    questionNext: "下一问",
+    threadStart: "开头",
+    threadEnd: "末尾",
+    stopNavigation: "停止定位",
+    findingQuestion: "正在寻找相邻提问…",
+    findingStart: "正在加载并前往对话开头…",
+    findingEnd: "正在前往对话末尾…",
+    reachedStart: "已到对话开头。",
+    reachedLoadedStart: "已到当前可加载的开头。",
+    reachedEnd: "已到对话末尾。",
+    noPreviousQuestion: "当前可加载的范围里没有更早的提问。",
+    noNextQuestion: "当前可加载的范围里没有更晚的提问。",
+    navigationIncomplete: "定位尚未完成，可以再试一次。"
   };
 
   // src/i18n/zh-TW.ts
@@ -2511,8 +2890,8 @@ ${text2}` : text2;
     findNext: "尋找並繼續",
     retryPosition: "從原位置重試",
     close: "關閉",
-    loadOlder: "載入更早",
-    stopLoading: "停止載入",
+    loadOlder: "掃描歷史",
+    stopLoading: "停止掃描",
     playNear: "從此處附近朗讀",
     saveSelection: "暫存選取文字",
     branchCount: "目前分支 · {count} 則問答",
@@ -2558,7 +2937,7 @@ ${text2}` : text2;
     buffering: "正在緩衝…",
     ended: "這則朗讀已結束。",
     resumePrevious: "從上次位置繼續 · {time}",
-    historyUpdated: "已更新目錄中的可見歷史。",
+    historyUpdated: "已將這次載入的歷史加入目錄。",
     locateSource: "正在捲動尋找原文…",
     sourceMissing: "暫時找不到原文。請載入更早的訊息或切回原本的分支。",
     quoteChanged: "已回到原回答，選取的文字可能已變更。",
@@ -2593,7 +2972,22 @@ ${text2}` : text2;
     timerInvalid: "請輸入 1 到 720 的整數。",
     timerRemaining: "定時剩餘 {time}",
     timerFinishing: "定時已到，正在播完目前回覆",
-    timerStopped: "定時已停止播放"
+    timerStopped: "定時已停止播放",
+    navigation: "定位",
+    questionPrevious: "上一問",
+    questionNext: "下一問",
+    threadStart: "開頭",
+    threadEnd: "結尾",
+    stopNavigation: "停止定位",
+    findingQuestion: "正在尋找相鄰提問…",
+    findingStart: "正在載入並前往對話開頭…",
+    findingEnd: "正在前往對話結尾…",
+    reachedStart: "已到對話開頭。",
+    reachedLoadedStart: "已到目前可載入的開頭。",
+    reachedEnd: "已到對話結尾。",
+    noPreviousQuestion: "目前可載入的範圍內沒有更早的提問。",
+    noNextQuestion: "目前可載入的範圍內沒有更晚的提問。",
+    navigationIncomplete: "定位尚未完成，可以再試一次。"
   };
 
   // src/i18n/index.ts
@@ -2636,7 +3030,7 @@ ${text2}` : text2;
   // src/reading/storage.ts
   var PREFIX = "chatgpt-mobile-reader:v1:";
   var RATES = [0.5, 0.75, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3];
-  var FONT_SCALES = [80, 90, 100, 110, 120, 130];
+  var FONT_SCALES = [50, 60, 70, 80, 90, 100, 110, 120, 130];
   var defaults = {
     continuous: false,
     follow: "answer",
@@ -2750,7 +3144,7 @@ ${text2}` : text2;
   };
 
   // src/ui/reader.css
-  var reader_default = ":host {\n  --surface: #f8f9f6;\n  --control: #e9eeea;\n  --ink: #192622;\n  --muted: #4e625b;\n  --line: #d3dfd8;\n  --accent: #235b4a;\n  --accent-ink: #fff;\n  --danger: #9b3034;\n  --shadow: 0 10px 32px #132c2530;\n  --vw: 100vw;\n  --vh: 100dvh;\n  --vx: 0px;\n  --vb: 0px;\n  --dock: 0px;\n  color-scheme: light;\n  --font-scale: 1;\n  font: calc(14px * var(--font-scale))/1.45 system-ui, -apple-system, sans-serif;\n  color: var(--ink);\n}\n:host([data-dark]) {\n  --surface: #202a26;\n  --control: #303e38;\n  --ink: #edf4ef;\n  --muted: #b5c5bd;\n  --line: #495b52;\n  --accent: #a1dfc6;\n  --accent-ink: #14372b;\n  --danger: #ffabb0;\n  --shadow: 0 10px 32px #0006;\n  color-scheme: dark;\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden] { display: none !important; }\nbutton, select, textarea, input { font: inherit; }\nbutton, select {\n  touch-action: manipulation;\n  border: 0;\n  border-radius: 11px;\n  background: var(--control);\n  color: var(--ink);\n  cursor: pointer;\n  min-inline-size: 44px;\n  min-block-size: 44px;\n  padding: 0 10px;\n}\nbutton:disabled { opacity: .45; cursor: default; }\nbutton:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible {\n  outline: 2px solid var(--accent);\n  outline-offset: 2px;\n}\nbutton.primary { background: var(--accent); color: var(--accent-ink); font-weight: 680; }\nbutton.plain { background: transparent; }\nbutton.danger { color: var(--danger); }\n.bar, .selection, .toast {\n  position: fixed;\n  left: calc(var(--vx) + var(--vw) / 2);\n  transform: translateX(-50%);\n  z-index: 48;\n  width: min(calc(var(--vw) - 16px), 34rem);\n  max-width: calc(var(--vw) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px);\n}\n.bar {\n  bottom: calc(max(var(--dock), env(safe-area-inset-bottom, 0px)) + 7px);\n  border: 1px solid var(--line);\n  border-radius: 17px;\n  box-shadow: var(--shadow);\n  background: var(--surface);\n  overflow: hidden;\n}\n.compact {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) 44px auto auto;\n  align-items: center;\n  gap: 4px;\n  padding: 5px;\n}\n.compact .title {\n  display: flex;\n  flex-direction: column;\n  justify-content: center;\n  text-align: start;\n  min-width: 0;\n}\n.title strong, .title small { display: block; max-width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }\n.title strong { font-size: calc(14px * var(--font-scale)); }\nsmall, .scope, .meta, .status, .time, .empty { color: var(--muted); }\n.title small { font-size: calc(11px * var(--font-scale)); }\n.compact .main-play { border-radius: 50%; padding: 0; font-size: calc(15px * var(--font-scale)); }\n.compact .entry { padding: 0 7px; font-size: calc(12px * var(--font-scale)); font-weight: 620; }\n.progress-mini { position: absolute; inset: auto 0 0; height: 3px; background: var(--line); }\n.progress-mini > span { display: block; height: 100%; background: var(--accent); width: 0; }\n.expanded {\n  border-bottom: 1px solid var(--line);\n  overflow-y: auto;\n  overscroll-behavior: contain;\n  padding: 8px 11px 10px;\n  max-height: min(19rem, calc(var(--vh) - var(--dock) - 79px));\n}\n.seek { display: block; width: 100%; height: 44px; padding: 0; margin: 0; accent-color: var(--accent); }\n.time { display: flex; justify-content: space-between; margin-top: -4px; font-size: calc(12px * var(--font-scale)); font-variant-numeric: tabular-nums; }\n.transport { display: grid; grid-template-columns: repeat(5, minmax(44px, 1fr)); gap: 4px; margin: 8px 0; }\n.transport button { padding: 0 3px; font-size: calc(12px * var(--font-scale)); }\n.options, .secondary, .batch, .inline-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n}\n.options button, .options select, .secondary button { font-size: calc(12px * var(--font-scale)); }\n.options label { display: flex; align-items: center; gap: 4px; font-size: calc(12px * var(--font-scale)); color: var(--muted); }\n.secondary { margin-top: 5px; }\n.status { margin: 4px 0; font-size: calc(12px * var(--font-scale)); overflow-wrap: anywhere; }\n.status:empty { display: none; }\n.setting-debug { margin-inline-start: auto; display: inline-flex; align-items: center; min-height: 44px; gap: 4px; color: var(--muted); font-size: calc(12px * var(--font-scale)); }\n.setting-debug input { accent-color: var(--accent); }\n.selection, .toast {\n  width: max-content;\n  max-width: min(calc(var(--vw) - 18px), 34rem);\n  bottom: var(--above-bar, calc(var(--dock) + 66px));\n  box-shadow: var(--shadow);\n  background: var(--surface);\n  border: 1px solid var(--line);\n  border-radius: 13px;\n  padding: 4px;\n  display: flex;\n  gap: 4px;\n  align-items: center;\n}\n.selection { z-index: 49; }\n.toast { padding: 8px 13px; margin: 0; font-size: calc(13px * var(--font-scale)); z-index: 50; }\n.sheet {\n  position: fixed;\n  inset: auto auto var(--vb) calc(var(--vx) + var(--vw) / 2);\n  transform: translateX(-50%);\n  padding: 0;\n  margin: 0;\n  width: min(var(--vw), 40rem);\n  max-width: 100%;\n  max-height: min(calc(var(--vh) - 9px), 38rem);\n  border: 1px solid var(--line);\n  border-radius: 20px 20px 0 0;\n  background: var(--surface);\n  color: var(--ink);\n  box-shadow: var(--shadow);\n  overflow: hidden;\n}\n.sheet::backdrop { background: #07161272; }\n.sheet-inner { display: flex; flex-direction: column; max-height: min(calc(var(--vh) - 12px), 38rem); min-height: min(19rem, 62dvh); padding-bottom: env(safe-area-inset-bottom, 0px); }\n.sheet-head {\n  padding: 7px 11px 3px 15px;\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  gap: 10px;\n  flex: none;\n}\nh2 { font-size: calc(18px * var(--font-scale)); margin: 0; letter-spacing: .01em; }\n.sheet-body { display: flex; flex-direction: column; min-height: 0; flex: 1; }\n.scope { display: flex; justify-content: space-between; align-items: center; gap: 5px; padding: 0 10px 6px 15px; font-size: calc(12px * var(--font-scale)); flex: none; }\n.scope button { font-size: calc(12px * var(--font-scale)); }\n.sheet-scroll {\n  min-height: 0;\n  flex: 1;\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 0 9px 7px;\n  scrollbar-width: thin;\n}\n.row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) 49px;\n  gap: 5px;\n  border-top: 1px solid var(--line);\n  align-items: center;\n}\n.row > button { padding: 6px; }\n.row .jump { display: grid; grid-template-columns: 2ch minmax(0, 1fr); text-align: start; align-items: center; gap: 10px; background: transparent; }\n.row .ordinal { color: var(--muted); font-size: calc(12px * var(--font-scale)); align-self: start; margin-top: 1px; font-variant-numeric: tabular-nums; }\n.row-title { overflow-wrap: anywhere; }\n.row .row-state { display: block; color: var(--muted); font-size: calc(11px * var(--font-scale)); }\n.row[data-playing] { background: var(--control); }\n.row[data-playing] .row-state { color: var(--accent); font-weight: 650; }\n.row[data-browsing] .ordinal { color: var(--accent); font-weight: 730; }\n.row .row-play { font-size: calc(12px * var(--font-scale)); }\n.batch { flex: none; border-top: 1px solid var(--line); padding: 4px 8px; }\n.batch button, .inline-actions button { font-size: calc(12px * var(--font-scale)); }\n.inbox-card { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 3px; border-top: 1px solid var(--line); padding: 7px 0; }\n.check { display: grid; place-items: center; width: 44px; height: 44px; }\n.check input { width: 19px; height: 19px; accent-color: var(--accent); }\n.inbox-content { min-width: 0; }\n.inbox-content p { margin: 0 0 4px; overflow-wrap: anywhere; }\n.inbox-content .meta { font-size: calc(11px * var(--font-scale)); }\n.inbox-content blockquote {\n  margin: 5px 0;\n  border-inline-start: 2px solid var(--line);\n  padding: 0 8px;\n  overflow: auto;\n  max-height: 10rem;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\ntextarea {\n  display: block;\n  width: 100%;\n  min-height: 44px;\n  resize: vertical;\n  padding: 6px 8px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  color: var(--ink);\n  background: transparent;\n}\n.empty { margin: 12px 8px; padding: 12px 0; }\n.sheet-status { margin: 0; padding: 0 14px; }\n.inline-actions { margin-top: 5px; }\n.manual { padding: 6px 10px; }\n@media (max-height: 440px) {\n  .expanded { max-height: max(68px, calc(var(--vh) - var(--dock) - 69px)); }\n  .sheet-head { padding-top: 2px; }\n}\n\n.options select { max-inline-size: 100%; }\n.selection { flex-wrap: wrap; }\n.selection button { max-inline-size: 100%; }\n.language-option { max-inline-size: 100%; flex-wrap: wrap; }\n\n.font-option { max-inline-size: 100%; flex-wrap: wrap; }\n.sleep-timer {\n  border-top: 1px solid var(--line);\n  margin-block-start: 6px;\n}\n.sleep-timer summary {\n  min-block-size: 44px;\n  padding: 10px 0;\n  cursor: pointer;\n  touch-action: manipulation;\n}\n.timer-summary { margin-inline-start: 8px; }\n.timer-form {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.timer-form label {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n  max-inline-size: 100%;\n}\n.timer-form select { max-inline-size: 100%; }\n.timer-minutes {\n  min-block-size: 44px;\n  inline-size: 5.5em;\n  padding: 0 6px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  color: var(--ink);\n  background: var(--surface);\n}\n.timer-error { align-self: center; color: var(--danger); }\n.timer-error:empty { display: none; }\n";
+  var reader_default = ":host {\n  --surface: #f8f9f6;\n  --control: #e9eeea;\n  --ink: #192622;\n  --muted: #4e625b;\n  --line: #d3dfd8;\n  --accent: #235b4a;\n  --accent-ink: #fff;\n  --danger: #9b3034;\n  --shadow: 0 10px 32px #132c2530;\n  --vw: 100vw;\n  --vh: 100dvh;\n  --vx: 0px;\n  --vb: 0px;\n  --dock: 0px;\n  color-scheme: light;\n  --font-scale: 1;\n  --density: min(1, max(.55, var(--font-scale)));\n  --control-size: max(34px, calc(44px * var(--density)));\n  --control-gap: calc(5px * var(--density));\n  font: calc(14px * var(--font-scale))/1.45 system-ui, -apple-system, sans-serif;\n  color: var(--ink);\n}\n:host([data-dark]) {\n  --surface: #202a26;\n  --control: #303e38;\n  --ink: #edf4ef;\n  --muted: #b5c5bd;\n  --line: #495b52;\n  --accent: #a1dfc6;\n  --accent-ink: #14372b;\n  --danger: #ffabb0;\n  --shadow: 0 10px 32px #0006;\n  color-scheme: dark;\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden] { display: none !important; }\nbutton, select, textarea, input { font: inherit; }\nbutton, select {\n  touch-action: manipulation;\n  border: 0;\n  border-radius: calc(11px * var(--density));\n  background: var(--control);\n  color: var(--ink);\n  cursor: pointer;\n  min-inline-size: var(--control-size);\n  min-block-size: var(--control-size);\n  padding: 0 calc(10px * var(--density));\n}\nbutton:disabled { opacity: .45; cursor: default; }\nbutton:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible {\n  outline: 2px solid var(--accent);\n  outline-offset: 2px;\n}\nbutton.primary { background: var(--accent); color: var(--accent-ink); font-weight: 680; }\nbutton.plain { background: transparent; }\nbutton.danger { color: var(--danger); }\n.bar, .selection, .toast {\n  position: fixed;\n  left: calc(var(--vx) + var(--vw) / 2);\n  transform: translateX(-50%);\n  z-index: 48;\n  width: min(calc(var(--vw) - 16px), 34rem);\n  max-width: calc(var(--vw) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px);\n}\n.bar {\n  --navigation-space: 0px;\n  bottom: calc(max(var(--dock), env(safe-area-inset-bottom, 0px)) + 7px);\n  border: 1px solid var(--line);\n  border-radius: calc(17px * var(--density));\n  box-shadow: var(--shadow);\n  background: var(--surface);\n  overflow: hidden;\n}\n.compact {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) 44px repeat(3, auto);\n  align-items: center;\n  gap: calc(4px * var(--density));\n  padding: var(--control-gap);\n}\n.compact .title {\n  display: flex;\n  flex-direction: column;\n  justify-content: center;\n  text-align: start;\n  min-width: 0;\n}\n.title strong, .title small { display: block; max-width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }\n.title strong { font-size: calc(14px * var(--font-scale)); }\nsmall, .scope, .meta, .status, .time, .empty { color: var(--muted); }\n.title small { font-size: calc(11px * var(--font-scale)); }\n.compact .main-play { border-radius: 50%; padding: 0; min-block-size: 44px; font-size: calc(15px * var(--font-scale)); }\n.compact .entry { padding: 0 calc(7px * var(--density)); font-size: calc(12px * var(--font-scale)); font-weight: 620; }\n.progress-mini { position: absolute; inset: auto 0 0; height: 3px; background: var(--line); }\n.progress-mini > span { display: block; height: 100%; background: var(--accent); width: 0; }\n.expanded {\n  border-bottom: 1px solid var(--line);\n  overflow-y: auto;\n  overscroll-behavior: contain;\n  padding: calc(8px * var(--density)) calc(11px * var(--density)) calc(10px * var(--density));\n  max-height: min(19rem, max(var(--control-size), calc(var(--vh) - var(--dock) - 68px - var(--navigation-space))));\n}\n.seek { display: block; width: 100%; height: var(--control-size); padding: 0; margin: 0; accent-color: var(--accent); }\n.time { display: flex; justify-content: space-between; margin-top: -4px; font-size: calc(12px * var(--font-scale)); font-variant-numeric: tabular-nums; }\n.transport { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: calc(4px * var(--density)); margin: calc(8px * var(--density)) 0; }\n.transport button { padding: 0 3px; font-size: calc(12px * var(--font-scale)); }\n.options, .secondary, .batch, .inline-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: var(--control-gap);\n}\n.options button, .options select, .secondary button { font-size: calc(12px * var(--font-scale)); }\n.options label { display: flex; align-items: center; gap: calc(4px * var(--density)); font-size: calc(12px * var(--font-scale)); color: var(--muted); }\n.secondary { margin-top: var(--control-gap); }\n.status { margin: 4px 0; font-size: calc(12px * var(--font-scale)); overflow-wrap: anywhere; }\n.status:empty { display: none; }\n.setting-debug { margin-inline-start: auto; display: inline-flex; align-items: center; min-height: var(--control-size); gap: calc(4px * var(--density)); color: var(--muted); font-size: calc(12px * var(--font-scale)); }\n.setting-debug input { accent-color: var(--accent); }\n.selection, .toast {\n  width: max-content;\n  max-width: min(calc(var(--vw) - 18px), 34rem);\n  bottom: var(--above-bar, calc(var(--dock) + 66px));\n  box-shadow: var(--shadow);\n  background: var(--surface);\n  border: 1px solid var(--line);\n  border-radius: calc(13px * var(--density));\n  padding: 4px;\n  display: flex;\n  gap: calc(4px * var(--density));\n  align-items: center;\n}\n.selection { z-index: 49; }\n.toast { padding: calc(8px * var(--density)) calc(13px * var(--density)); margin: 0; font-size: calc(13px * var(--font-scale)); z-index: 50; }\n.sheet {\n  position: fixed;\n  inset: auto auto var(--vb) calc(var(--vx) + var(--vw) / 2);\n  transform: translateX(-50%);\n  padding: 0;\n  margin: 0;\n  width: min(var(--vw), 40rem);\n  max-width: 100%;\n  max-height: min(calc(var(--vh) - 9px), 38rem);\n  border: 1px solid var(--line);\n  border-radius: calc(20px * var(--density)) calc(20px * var(--density)) 0 0;\n  background: var(--surface);\n  color: var(--ink);\n  box-shadow: var(--shadow);\n  overflow: hidden;\n}\n.sheet::backdrop { background: #07161272; }\n.sheet-inner { display: flex; flex-direction: column; max-height: min(calc(var(--vh) - 12px), 38rem); min-height: min(calc(19rem * var(--density)), 62dvh); padding-bottom: env(safe-area-inset-bottom, 0px); }\n.sheet-head {\n  padding: calc(7px * var(--density)) calc(11px * var(--density)) calc(3px * var(--density)) calc(15px * var(--density));\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  gap: calc(10px * var(--density));\n  flex: none;\n}\nh2 { font-size: calc(18px * var(--font-scale)); margin: 0; letter-spacing: .01em; }\n.sheet-body { display: flex; flex-direction: column; min-height: 0; flex: 1; }\n.scope { display: flex; justify-content: space-between; align-items: center; gap: var(--control-gap); padding: 0 calc(10px * var(--density)) calc(6px * var(--density)) calc(15px * var(--density)); font-size: calc(12px * var(--font-scale)); flex: none; }\n.scope button { font-size: calc(12px * var(--font-scale)); }\n.sheet-scroll {\n  min-height: 0;\n  flex: 1;\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 0 calc(9px * var(--density)) calc(7px * var(--density));\n  scrollbar-width: thin;\n}\n.row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) max(var(--control-size), calc(49px * var(--density)));\n  gap: var(--control-gap);\n  border-top: 1px solid var(--line);\n  align-items: center;\n}\n.row > button { padding: calc(6px * var(--density)); }\n.row .jump { display: grid; grid-template-columns: 3ch minmax(0, 1fr); text-align: start; align-items: center; gap: calc(10px * var(--density)); background: transparent; }\n.row .ordinal { color: var(--muted); font-size: calc(12px * var(--font-scale)); align-self: start; margin-top: 1px; font-variant-numeric: tabular-nums; }\n.row-title { overflow-wrap: anywhere; }\n.row .row-state { display: block; color: var(--muted); font-size: calc(11px * var(--font-scale)); }\n.row[data-playing] { background: var(--control); }\n.row[data-playing] .row-state { color: var(--accent); font-weight: 650; }\n.row[data-browsing] .ordinal { color: var(--accent); font-weight: 730; }\n.row .row-play { font-size: calc(12px * var(--font-scale)); }\n.batch { flex: none; border-top: 1px solid var(--line); padding: calc(4px * var(--density)) calc(8px * var(--density)); }\n.batch button, .inline-actions button { font-size: calc(12px * var(--font-scale)); }\n.inbox-card { display: grid; grid-template-columns: var(--control-size) minmax(0, 1fr); gap: 3px; border-top: 1px solid var(--line); padding: calc(7px * var(--density)) 0; }\n.check { display: grid; place-items: center; width: var(--control-size); height: var(--control-size); }\n.check input { width: max(14px, calc(19px * var(--density))); height: max(14px, calc(19px * var(--density))); accent-color: var(--accent); }\n.inbox-content { min-width: 0; }\n.inbox-content p { margin: 0 0 4px; overflow-wrap: anywhere; }\n.inbox-content .meta { font-size: calc(11px * var(--font-scale)); }\n.inbox-content blockquote {\n  margin: 5px 0;\n  border-inline-start: 2px solid var(--line);\n  padding: 0 8px;\n  overflow: auto;\n  max-height: 10rem;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\ntextarea {\n  display: block;\n  width: 100%;\n  min-height: var(--control-size);\n  resize: vertical;\n  padding: calc(6px * var(--density)) calc(8px * var(--density));\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  color: var(--ink);\n  background: transparent;\n}\n.empty { margin: 12px 8px; padding: 12px 0; }\n.sheet-status { margin: 0; padding: 0 14px; }\n.inline-actions { margin-top: 5px; }\n.manual { padding: 6px 10px; }\n@media (max-height: 440px) {\n\n  .sheet-head { padding-top: 2px; }\n}\n\n.options select { max-inline-size: 100%; }\n.selection { flex-wrap: wrap; }\n.selection button { max-inline-size: 100%; }\n.language-option { max-inline-size: 100%; flex-wrap: wrap; }\n\n.font-option { max-inline-size: 100%; flex-wrap: wrap; }\n.sleep-timer {\n  border-top: 1px solid var(--line);\n  margin-block-start: 6px;\n}\n.sleep-timer summary {\n  min-block-size: var(--control-size);\n  padding: calc(10px * var(--density)) 0;\n  cursor: pointer;\n  touch-action: manipulation;\n}\n.timer-summary { margin-inline-start: 8px; }\n.timer-form {\n  display: flex;\n  flex-wrap: wrap;\n  gap: var(--control-gap);\n}\n.timer-form label {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: var(--control-gap);\n  max-inline-size: 100%;\n}\n.timer-form select { max-inline-size: 100%; }\n.timer-minutes {\n  min-block-size: var(--control-size);\n  inline-size: 5.5em;\n  padding: 0 6px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  color: var(--ink);\n  background: var(--surface);\n}\n.timer-error { align-self: center; color: var(--danger); }\n.timer-error:empty { display: none; }\n\n.bar:has(.reading-navigation:not([hidden])) {\n  --navigation-space: calc(var(--control-size) + 12px * var(--density));\n}\n.bar:has(.navigation-progress:not([hidden])) {\n  --navigation-space: calc(2 * var(--control-size) + 16px * var(--density));\n}\n.reading-navigation {\n  padding: var(--control-gap);\n  border-bottom: 1px solid var(--line);\n}\n.navigation-actions {\n  display: grid;\n  grid-template-columns: repeat(4, minmax(0, 1fr));\n  gap: var(--control-gap);\n}\n.navigation-actions button, .stop-navigation {\n  padding: 0 calc(5px * var(--density));\n  font-size: calc(12px * var(--font-scale));\n}\n.navigation-progress {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: var(--control-gap);\n  margin-top: var(--control-gap);\n}\n.navigation-status {\n  color: var(--muted);\n  margin: 0;\n  min-width: 0;\n  font-size: calc(12px * var(--font-scale));\n}\n";
 
   // src/ui/mobile.ts
   var HISTORY_PANEL = "__chatgptMobileReaderPanel";
@@ -2798,6 +3192,7 @@ ${text2}` : text2;
     toc;
     inbox;
     sheetTitle;
+    navigationOpen = false;
     closeButton;
     bodyStatus;
     selectionBar;
@@ -2863,7 +3258,7 @@ ${text2}` : text2;
       const progress = element("div", "progress-mini");
       progress.setAttribute("aria-hidden", "true");
       progress.append(element("span"));
-      bar.append(expanded, compactRow, progress);
+      bar.append(expanded, this.makeNavigation(), compactRow, progress);
       const sheet = element("dialog", "sheet");
       sheet.setAttribute("aria-labelledby", "sheet-title");
       const sheetInner = element("div", "sheet-inner");
@@ -2898,12 +3293,26 @@ ${text2}` : text2;
       title.addEventListener("click", () => {
         this.expanded.hidden = !this.expanded.hidden;
         title.setAttribute("aria-expanded", String(!this.expanded.hidden));
+        if (this.expanded.hidden) this.navigationOpen = false;
+        this.renderNavigation(this.view?.navigating);
         this.layout(this.composer);
       });
       const compact = this.read(".compact");
       const toggle = button("▶", this.actions.toggle, "main-play primary");
+      const navigationToggle = button("", () => {
+        if (!this.expanded.hidden) {
+          this.expanded.hidden = true;
+          title.setAttribute("aria-expanded", "false");
+          this.navigationOpen = false;
+        } else this.navigationOpen = !this.navigationOpen;
+        this.renderNavigation(this.view?.navigating);
+        this.layout(this.composer);
+      }, "entry navigation-toggle");
+      navigationToggle.setAttribute("aria-controls", "reader-navigation");
+      navigationToggle.setAttribute("aria-expanded", "false");
       compact.append(
         toggle,
+        navigationToggle,
         button("", () => this.open("toc"), "entry toc-button"),
         button(this.t("inbox"), () => this.open("inbox"), "entry inbox-button")
       );
@@ -3001,6 +3410,32 @@ ${text2}` : text2;
       this.localize();
       document.body.append(this.host);
     }
+    makeNavigation() {
+      const nav = element("div", "reading-navigation");
+      nav.id = "reader-navigation";
+      nav.hidden = true;
+      const controls = element("div", "navigation-actions");
+      const targets = ["start", "previous", "next", "end"];
+      for (const target of targets) controls.append(button("", () => this.actions.navigate(target), `jump-${target}`));
+      const progress = element("div", "navigation-progress");
+      progress.hidden = true;
+      progress.append(
+        statusElement("navigation-status"),
+        button("", () => this.actions.stopNavigation(), "stop-navigation")
+      );
+      nav.append(controls, progress);
+      return nav;
+    }
+    renderNavigation(target) {
+      const open = this.navigationOpen || !this.expanded.hidden || target !== void 0;
+      this.read(".reading-navigation").hidden = !open;
+      this.read(".navigation-toggle").setAttribute("aria-expanded", String(open));
+      this.read(".navigation-progress").hidden = !target;
+      if (target) {
+        const message = target === "start" ? "findingStart" : target === "end" ? "findingEnd" : "findingQuestion";
+        text(this.read(".navigation-status"), this.t(message));
+      }
+    }
     makeSleepControls() {
       const details = element("details", "sleep-timer");
       const summary = element("summary");
@@ -3054,6 +3489,12 @@ ${text2}` : text2;
         ".toc-button": "toc",
         ".previous": "previous",
         ".next": "next",
+        ".navigation-toggle": "navigation",
+        ".jump-start": "threadStart",
+        ".jump-end": "threadEnd",
+        ".jump-previous": "questionPrevious",
+        ".jump-next": "questionNext",
+        ".stop-navigation": "stopNavigation",
         ".back10": "backTen",
         ".ahead10": "forwardTen",
         ".mark": "mark",
@@ -3191,6 +3632,7 @@ ${text2}` : text2;
       const mode = this.read(".mode");
       mode.setAttribute("aria-pressed", String(view.settings.continuous));
       text(mode, view.settings.continuous ? this.t("continuous") : this.t("single"));
+      this.renderNavigation(view.navigating);
       if (this.panel === "toc") this.renderToc(view);
       if (this.panel === "inbox") this.renderInbox(view);
     }
@@ -3278,7 +3720,7 @@ ${text2}` : text2;
       const summary = view.complete ? this.t("branchCount", { count: view.rows.length }) : this.t("partialCount", { count: view.rows.length });
       text(this.read(".scope span", this.toc), summary);
       const scan = this.read(".scan", this.toc);
-      scan.hidden = view.complete;
+      scan.hidden = view.complete && !view.scanning;
       text(scan, view.scanning ? this.t("stopLoading") : this.t("loadOlder"));
       if (view.rows !== this.rowSource) {
         this.rowSource = view.rows;
@@ -3483,7 +3925,7 @@ ${text2}` : text2;
       isCurrent: (ticket) => this.queue.isCurrent(ticket),
       attach: (media) => this.engine.attach(media),
       rejected: (ticket, audio, error) => this.engine.rejected(ticket, audio, error),
-      history: (id, branch) => this.nativeHistory(id, branch)
+      history: (id, update) => this.nativeHistory(id, update)
     });
     sleep = new SleepTimer();
     sleepTick;
@@ -3503,7 +3945,7 @@ ${text2}` : text2;
     });
     ui;
     snapshot = this.engine.snapshot;
-    pendingBranches = /* @__PURE__ */ new Map();
+    pendingHistory = /* @__PURE__ */ new Map();
     items = [];
     reading;
     syncing = false;
@@ -3512,6 +3954,7 @@ ${text2}` : text2;
     selection;
     movement;
     scanning = false;
+    navigating;
     lastPositionSaved = 0;
     saveKey;
     mediaControls = false;
@@ -3559,6 +4002,11 @@ ${text2}` : text2;
           if (row.answer) this.openTrack(row.answer.id);
         },
         scan: () => void this.scan(),
+        navigate: (target) => void this.navigate(target),
+        stopNavigation: () => {
+          this.stopMovement();
+          this.render();
+        },
         openItem: (item, play) => this.openItem(item, play),
         note: (item, note) => this.note(item, note),
         remove: (ids) => this.remove(ids),
@@ -3590,6 +4038,7 @@ ${text2}` : text2;
         if (this.ui?.owns(event) || this.ui?.hasPanel) return;
         this.follow.suspend();
         this.stopMovement();
+        this.adapter.navigation.clearFocus();
         this.queue.cancelLocate();
         this.render();
       };
@@ -3628,9 +4077,12 @@ ${text2}` : text2;
       });
       matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => this.ui?.layout(this.adapter.composer()));
     }
-    nativeHistory(id, branch) {
-      this.pendingBranches.set(id, branch);
-      while (this.pendingBranches.size > 2) this.pendingBranches.delete(this.pendingBranches.keys().next().value);
+    nativeHistory(id, update) {
+      const buffered = this.pendingHistory.get(id) ?? [];
+      buffered.push(update);
+      this.pendingHistory.delete(id);
+      this.pendingHistory.set(id, buffered.slice(-64));
+      while (this.pendingHistory.size > 2) this.pendingHistory.delete(this.pendingHistory.keys().next().value);
       if (id === this.adapter.id) this.refresh();
     }
     routeChanged() {
@@ -3651,10 +4103,11 @@ ${text2}` : text2;
       if (this.syncing || !this.adapter.id) return;
       this.syncing = true;
       try {
-        const branch = this.pendingBranches.get(this.adapter.id);
-        if (branch) {
-          this.index.offer(branch);
-          this.pendingBranches.delete(this.adapter.id);
+        const updates = this.pendingHistory.get(this.adapter.id);
+        this.pendingHistory.delete(this.adapter.id);
+        for (const update of updates ?? []) {
+          if (update.kind === "page") this.index.offerPage(update.page);
+          else this.index.offer(update.branch);
         }
         const page2 = this.adapter.snapshot();
         this.index.update(page2.turns, page2.busy, page2.newest);
@@ -3769,6 +4222,7 @@ ${text2}` : text2;
           browsing: this.reading,
           complete: this.index.complete,
           scanning: this.scanning,
+          navigating: this.navigating,
           items: this.items,
           storageAvailable: this.storage.available
         });
@@ -3847,6 +4301,36 @@ ${text2}` : text2;
       this.movement?.abort();
       this.movement = void 0;
       this.scanning = false;
+      this.navigating = void 0;
+    }
+    async navigate(target) {
+      this.stopMovement();
+      this.queue.cancelLocate();
+      this.follow.suspend();
+      this.refresh();
+      const controller = new AbortController();
+      this.movement = controller;
+      this.navigating = target;
+      this.render();
+      try {
+        const result = await this.adapter.navigation.go(target, controller.signal, () => this.refresh(), () => {
+          if (!this.index.complete) return false;
+          const row = target === "start" ? this.index.rows[0] : this.index.rows.at(-1);
+          const id = target === "start" ? row?.userId ?? row?.id : row?.id;
+          return Boolean(id && this.adapter.isMounted(id));
+        });
+        if (controller.signal.aborted) return;
+        if (result === "incomplete") this.ui?.message(this.t("navigationIncomplete"));
+        else if (result === "edge") {
+          const key = target === "previous" ? "noPreviousQuestion" : target === "next" ? "noNextQuestion" : target === "end" ? "reachedEnd" : this.index.complete ? "reachedStart" : "reachedLoadedStart";
+          this.ui?.message(this.t(key));
+        }
+      } finally {
+        if (this.movement === controller) {
+          this.stopMovement();
+          this.refresh();
+        }
+      }
     }
     async scan() {
       if (this.scanning) {
@@ -3855,12 +4339,22 @@ ${text2}` : text2;
         return;
       }
       this.stopMovement();
+      this.queue.cancelLocate();
+      this.follow.suspend();
+      this.refresh();
+      const anchor = this.adapter.browsing();
       this.scanning = true;
       const controller = new AbortController();
       this.movement = controller;
       this.render();
       try {
-        await this.adapter.loadOlder(controller.signal);
+        await this.adapter.navigation.scan(
+          anchor,
+          controller.signal,
+          () => this.refresh(),
+          () => this.index.complete,
+          (id) => this.queue.relative(id)
+        );
         if (!controller.signal.aborted) this.ui?.message(this.t("historyUpdated"));
       } finally {
         if (this.movement === controller) {
@@ -3876,7 +4370,7 @@ ${text2}` : text2;
       const controller = new AbortController();
       this.movement = controller;
       this.ui?.message(this.t("locateSource"));
-      const found = await this.adapter.locate(id, controller.signal, () => this.queue.relative(id));
+      const found = await this.adapter.navigation.locate(id, controller.signal, () => this.queue.relative(id), () => this.refresh());
       if (controller.signal.aborted) return false;
       this.movement = void 0;
       if (!found) this.ui?.message(this.t("sourceMissing"));
@@ -3887,6 +4381,7 @@ ${text2}` : text2;
       this.render();
       const found = await this.position(id);
       if (!found) return false;
+      this.adapter.navigation.clearFocus();
       const body = this.adapter.body(id);
       const target = body && item?.quote ? quoteElement(body, item.quote) : body && item?.seconds !== void 0 && this.snapshot.ticket?.id === id ? this.mapper.at(body, item.seconds, this.snapshot.duration)?.element : void 0;
       this.adapter.reveal(id, target, Boolean(target));

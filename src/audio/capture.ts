@@ -2,7 +2,7 @@
  * Speech retention adapted from ChatGPT Audio Controls & Read Aloud.
  * Copyright (c) 2026 Infoxica. MIT. See licenses/infoxica-MIT.txt.
  */
-import { parseBranch, type BranchMessage } from '../chatgpt/index.ts';
+import { parseBranch, parseMessagePage, type HistoryUpdate } from '../chatgpt/index.ts';
 
 export const AUDIO_LIMIT = 32 * 1024 * 1024;
 const HISTORY_LIMIT = 20 * 1024 * 1024;
@@ -60,7 +60,7 @@ interface Hooks {
   isCurrent(ticket: Ticket): boolean;
   attach(media: NativeMedia): boolean;
   rejected(ticket: Ticket, media: HTMLAudioElement, error: unknown): void;
-  history(id: string, branch: BranchMessage[]): void;
+  history(id: string, update: HistoryUpdate): void;
 }
 
 function parseUrl(input: RequestInfo | URL): URL | undefined {
@@ -167,10 +167,17 @@ export class NativeAudioCapture {
         }
         return capture.fetchSpeech(input, init, ticket, (value, options) => nativeFetch.call(this, value, options));
       }
-      const historyId = url.origin === location.origin
-        ? url.pathname.match(/^\/backend-api\/conversation\/([\w-]+)\/?$/)?.[1] : undefined;
+      const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+      const history = url.origin === location.origin && method.toUpperCase() === 'GET';
+      const graph = history && url.pathname.match(/^\/backend-api\/conversation\/([\w-]+)\/?$/)?.[1];
+      const paged = history && !url.searchParams.has('after')
+        && url.pathname.match(/^\/backend-api\/conversations\/([\w-]+)\/messages\/?$/)?.[1];
       const response = nativeFetch.call(this, input, init);
-      if (historyId) void response.then(value => capture.readHistory(historyId, value)).catch(() => {});
+      const historyId = graph || paged;
+      if (historyId) {
+        const before = graph ? undefined : url.searchParams.get('before');
+        void response.then(value => capture.readHistory(historyId, value, before)).catch(() => {});
+      }
       return response;
     };
 
@@ -430,23 +437,34 @@ export class NativeAudioCapture {
     return play;
   }
 
-  async readHistory(id: string, response: Response): Promise<void> {
+  private async readHistory(id: string, response: Response, before?: string | null): Promise<void> {
     if (!response.ok || !/json/i.test(response.headers.get('content-type') ?? '') || !response.body) return;
-    this.historyJobs.get(id)?.abort();
-    for (const [other, job] of this.historyJobs) {
-      if (other !== id) { job.abort(); this.historyJobs.delete(other); }
-    }
+    const key = JSON.stringify([id, before === undefined ? 'graph' : 'page', before]);
+    this.historyJobs.get(key)?.abort();
+    this.historyJobs.delete(key);
     const controller = new AbortController();
-    this.historyJobs.set(id, controller);
+    this.historyJobs.set(key, controller);
+    while (this.historyJobs.size > 6) {
+      const oldest = this.historyJobs.keys().next().value!;
+      this.historyJobs.get(oldest)?.abort();
+      this.historyJobs.delete(oldest);
+    }
     const timeout = window.setTimeout(() => controller.abort(), 9000);
     try {
       const blob = await readBody(response.clone(), HISTORY_LIMIT, controller.signal);
-      const branch = parseBranch(JSON.parse(await blob.text()));
-      if (branch?.length && !controller.signal.aborted) this.hooks.history(id, branch);
+      const json: unknown = JSON.parse(await blob.text());
+      if (controller.signal.aborted) return;
+      if (before === undefined) {
+        const branch = parseBranch(json);
+        if (branch?.length) this.hooks.history(id, { kind: 'branch', branch });
+      } else {
+        const page = parseMessagePage(json, before);
+        if (page) this.hooks.history(id, { kind: 'page', page });
+      }
     } catch { /* The DOM index remains available. */ }
     finally {
       clearTimeout(timeout);
-      if (this.historyJobs.get(id) === controller) this.historyJobs.delete(id);
+      if (this.historyJobs.get(key) === controller) this.historyJobs.delete(key);
     }
   }
 }

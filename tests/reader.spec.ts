@@ -4,7 +4,7 @@ import { expect, test, type Page } from '@playwright/test';
 interface Fixture {
   active?: { id: string; audio: HTMLAudioElement };
   scroller: HTMLElement;
-  stats: { requests: string[]; plays: string[]; submitted: number; overlap: number };
+  stats: { history: (string | number | null)[]; requests: string[]; plays: string[]; submitted: number; overlap: number };
   blockNext(): void;
   finish(): void;
   generate(): void;
@@ -572,4 +572,133 @@ test('sleep timer cancellation and invalid minutes leave continuous playback ava
   await page.evaluate(() => window.fixture.finish());
   await active(page, 'alpha-a2');
   expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1', 'alpha-a2']);
+});
+
+async function promptAtTop(page: Page, number: number): Promise<void> {
+  await expect.poll(() => page.evaluate(expected => {
+    const selector = '[data-chatgpt-search-message-ids="alpha-q' + expected + '"]';
+    const prompt = document.querySelector(selector);
+    if (!prompt) return -1;
+    return prompt.getBoundingClientRect().top - window.fixture.scroller.getBoundingClientRect().top;
+  }, number), { timeout: 12_000 }).toBeCloseTo(18, -1);
+}
+
+async function navigationBar(page: Page): Promise<void> {
+  if (await page.locator('.reading-navigation').isHidden()) await page.locator('.navigation-toggle').click();
+  await expect(page.locator('.reading-navigation')).toBeVisible();
+}
+
+test('question jump buttons follow the viewport without reopening audio or the directory', async ({ page }) => {
+  await open(page, 'turns=9&seconds=75');
+  await chapter(page, 3);
+  await active(page, 'alpha-a3');
+  await page.evaluate(() => {
+    const prompt = document.querySelector('[data-chatgpt-search-message-ids="alpha-q4"]')!;
+    prompt.scrollIntoView({ block: 'start', behavior: 'instant' });
+    window.fixture.scroller.scrollTop -= 18;
+  });
+  await navigationBar(page);
+  await page.getByRole('button', { name: '下一问', exact: true }).click();
+  await promptAtTop(page, 5);
+  await page.getByRole('button', { name: '上一问', exact: true }).click();
+  await promptAtTop(page, 4);
+  await page.getByRole('button', { name: '上一问', exact: true }).click();
+  await promptAtTop(page, 3);
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a3']);
+  expect(await page.evaluate(() => window.fixture.active?.audio.paused)).toBe(false);
+  await expect(page.locator('.sheet')).not.toBeVisible();
+});
+
+test('previous question waits across the native history boundary and finds the adjacent prompt', async ({ page }) => {
+  await open(page, 'turns=70&virtual=1&local-index=1&paged=1&reverse=1&page-delay=700');
+  await navigationBar(page);
+  await page.evaluate(() => window.fixture.scroll(0));
+  await page.getByRole('button', { name: '上一问', exact: true }).click();
+  // Fifteen turns were loaded initially (56 through 70).
+  await promptAtTop(page, 55);
+  await page.getByRole('button', { name: '下一问', exact: true }).click();
+  await promptAtTop(page, 56);
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual([]);
+});
+
+test('start and end use native scroll boundaries even with an incomplete directory', async ({ page }) => {
+  await open(page, 'turns=72&virtual=1&local-index=1&paged=1&reverse=1&page-delay=500');
+  await navigationBar(page);
+  await page.getByRole('button', { name: '开头', exact: true }).click();
+  await expect(page.locator('.navigation-progress')).toBeVisible();
+  await expect(page.locator('[data-chatgpt-search-message-ids="alpha-q1"]')).toHaveCount(1, { timeout: 12_000 });
+  await expect(page.locator('.navigation-progress')).toBeHidden({ timeout: 12_000 });
+  await expect(page.locator('.toast')).toHaveText('已到当前可加载的开头。');
+  await page.getByRole('button', { name: '末尾', exact: true }).click();
+  await expect(page.locator('[data-chatgpt-search-message-ids="alpha-q72"]')).toHaveCount(1);
+  await expect(page.locator('.toast')).toHaveText('已到对话末尾。');
+  expect(await page.evaluate(() => Math.abs(window.fixture.scroller.scrollTop))).toBeLessThan(2);
+});
+
+test('a DOM-only scan stitches overlapping windows with recycled ordinals and restores the reader', async ({ page }) => {
+  await open(page, 'turns=125&virtual=1&local-index=1&paged=1&reverse=1&window-delay=145');
+  await page.locator('.toc-button').click();
+  expect(await page.locator('.row').count()).toBeLessThan(125);
+  await page.locator('.scan').click();
+  await expect(page.locator('.row')).toHaveCount(125, { timeout: 20_000 });
+  await expect(page.locator('.row-title').first()).toContainText('alpha 提问 1 ');
+  await expect(page.locator('.row-title').last()).toContainText('alpha 提问 125 ');
+  await expect(page.locator('.scope span')).toContainText('可能还有历史');
+  await expect(page.locator('.scan')).toHaveText('扫描历史');
+  expect(await page.evaluate(() => Math.abs(window.fixture.scroller.scrollTop))).toBeLessThan(4);
+});
+
+test('native older cursor pages complete a directory while most turns remain unmounted', async ({ page }) => {
+  const fetches: (string | null)[] = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith('/conversations/alpha/messages')) fetches.push(url.searchParams.get('before'));
+  });
+  await open(page, 'turns=84&virtual=1&local-index=1&paged=1&page-api=1&page-delay=420');
+  await navigationBar(page);
+  await page.getByRole('button', { name: '开头', exact: true }).click();
+  await expect(page.locator('.navigation-progress')).toBeHidden({ timeout: 12_000 });
+  expect(await page.locator('article[data-turn-key]').count()).toBeLessThan(20);
+  await page.locator('.toc-button').click();
+  await expect(page.locator('.scope span')).toHaveText('当前分支 · 84 条问答');
+  await expect(page.locator('.row')).toHaveCount(84);
+  expect(fetches).toEqual([null, '69', '52', '35', '18', '1']);
+});
+
+test('half-size controls and directory rows take less space and keep the play button reachable', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 860 });
+  await open(page, 'turns=14');
+  await expand(page);
+  const size = (selector: string) => page.locator(selector).evaluate(node => Number.parseFloat(getComputedStyle(node).fontSize));
+  const title = await size('.title strong');
+  const header = await size('main header');
+  const panelHeight = (await page.locator('.bar').boundingBox())!.height;
+  await page.locator('.toc-button').click();
+  const rowHeight = (await page.locator('.row').first().boundingBox())!.height;
+  await page.getByRole('button', { name: '关闭', exact: true }).click();
+
+  await page.getByLabel('界面字号').selectOption('50');
+  await expect.poll(() => size('.title strong')).toBeCloseTo(title / 2, 1);
+  expect(await size('main header')).toBe(header);
+  expect((await page.locator('.bar').boundingBox())!.height).toBeLessThan(panelHeight * 0.85);
+  expect((await page.locator('.main-play').boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await page.locator('.toc-button').click();
+  expect((await page.locator('.row').first().boundingBox())!.height).toBeLessThan(rowHeight * 0.85);
+  await page.reload();
+  await expand(page);
+  await expect(page.getByLabel('界面字号')).toHaveValue('50');
+});
+
+test('cancelling edge navigation prevents the script from pinning after a pending page loads', async ({ page }) => {
+  await open(page, 'turns=70&virtual=1&local-index=1&paged=1&reverse=1&page-api=1&page-delay=1000');
+  await navigationBar(page);
+  await page.getByRole('button', { name: '开头', exact: true }).click();
+  await expect(page.locator('.navigation-progress')).toBeVisible();
+  await page.getByRole('button', { name: '停止定位', exact: true }).click();
+  await expect(page.locator('.navigation-progress')).toBeHidden();
+  await expect.poll(() => page.evaluate(() => {
+    const scroller = window.fixture.scroller;
+    return scroller.scrollHeight - scroller.clientHeight + scroller.scrollTop;
+  }), { timeout: 5_000 }).toBeGreaterThan(1_000);
+  expect(await page.evaluate(() => window.fixture.stats.history)).toEqual([null, 55]);
 });

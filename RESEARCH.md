@@ -32,3 +32,7 @@
 [Tampermonkey 页面上下文](https://www.tampermonkey.net/documentation.php#meta:sandbox) · [浏览器自动播放行为](https://developer.mozilla.org/en-US/docs/Web/Media/Guides/Autoplay)
 
 最终浏览器验证覆盖原生触发、分块流、MSE 暂停恢复、消息分支、远距虚拟滚动和自动播放拒绝。125 轮用例由已发生的网页响应提供完整父链，50 轮用例仅依赖原生滚动加载。对齐功能采用加权估算。环境和结果见 [测试报告](TEST_REPORT.md)。
+
+## 2026-11-30 长对话补充
+
+AI Chat TOC 的实际站点记录指出，比较旧的内容会在滚动区停留于最早边界时逐页加载。页插入后，浏览器滚动锚定可能改变当前位置。搜索节点的回退编号会随挂载窗口移动。新版因此使用稳定身份连接相邻窗口，观察网页自己发出的 `/backend-api/conversations/<id>/messages` 分页，并以滚动与消息窗口变化作为等待信号。 [AI Chat TOC 站点调研](https://github.com/harshmann10/AI-Chat-TOC/blob/ef667a7a69cc880298b3756b55df5182f570c38c/FINDINGS.md)

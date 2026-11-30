@@ -15,6 +15,25 @@ function wav(seconds) {
 
 createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1:4179');
+  const messagesPage = url.pathname.match(/^\/backend-api\/conversations\/([\w-]+)\/messages$/);
+  if (messagesPage) {
+    const id = messagesPage[1];
+    const end = Number(url.searchParams.get('before') ?? url.searchParams.get('turns') ?? 10);
+    const start = Math.max(0, end - Number(url.searchParams.get('num_turns') ?? 15));
+    const messages = [];
+    for (let index = start + 1; index <= end; index++) {
+      for (const role of ['user', 'assistant']) {
+        const key = id + '-' + (role === 'user' ? 'q' : 'a') + index;
+        const text = role === 'user' ? id + ' 提问 ' + index + ' 如何保持阅读连续性？' : '回答 ' + key;
+        messages.push({ id: key, author: { role }, content: { parts: [text] }, create_time: index * 2 + Number(role === 'assistant') });
+      }
+    }
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ messages: messages.reverse(), page_info: {
+      has_previous_page: start > 0, start_cursor: String(start),
+    } }));
+    return;
+  }
   const history = url.pathname.match(/^\/backend-api\/conversation\/(\w+)$/);
   if (history) {
     const id = history[1];

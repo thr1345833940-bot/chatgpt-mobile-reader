@@ -1,5 +1,5 @@
 import type { ConversationIndex, Row } from '../chatgpt/index.ts';
-import { wait, type ChatGPTAdapter } from '../chatgpt/site.ts';
+import type { ChatGPTAdapter } from '../chatgpt/site.ts';
 import type { Ticket } from './capture.ts';
 import type { AudioEngine, Playback, Target } from './engine.ts';
 
@@ -104,7 +104,7 @@ export class PlaybackQueue {
       if (!allowLocate) { this.notice = 'missing'; this.publish(); return; }
       this.notice = 'locating';
       this.publish();
-      const found = await this.adapter.locate(intent.id, controller.signal, () => this.relative(intent.id));
+      const found = await this.adapter.navigation.locate(intent.id, controller.signal, () => this.relative(intent.id), () => this.options.sync());
       if (controller.signal.aborted) return;
       if (!found) { this.notice = 'missing'; this.publish(); return; }
       this.options.sync();

@@ -4,7 +4,7 @@ import { record } from '../chatgpt/index.ts';
 
 const PREFIX = 'chatgpt-mobile-reader:v1:';
 const RATES = [0.5, 0.75, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3] as const;
-const FONT_SCALES = [80, 90, 100, 110, 120, 130] as const;
+const FONT_SCALES = [50, 60, 70, 80, 90, 100, 110, 120, 130] as const;
 export { RATES, FONT_SCALES };
 
 export interface Settings {

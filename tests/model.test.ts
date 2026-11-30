@@ -90,3 +90,51 @@ test('paragraph weights account for multilingual text, digits and pauses', () =>
   assert.ok(speechWeight('123,567.') > speechWeight('123'));
   assert.ok(speechWeight('an explanation') > speechWeight('an'));
 });
+
+test('joins native pages by their cursors in older-to-newer order and checks the mounted branch', () => {
+  const index = new ConversationIndex();
+  const turns = [turn(1), turn(2), turn(3)];
+  const branch = turns.map(({ user, answer }): BranchMessage[] => [
+    { ...user!, role: 'user' }, { ...answer!, role: 'assistant' },
+  ]);
+  index.offerPage({ before: 'cursor-1', earlier: null, messages: branch[0] });
+  index.update(turns.slice(2), false, true);
+  assert.equal(index.complete, false);
+  index.offerPage({ before: null, earlier: 'cursor-2', messages: branch[2] });
+  index.update(turns.slice(2), false, true);
+  assert.equal(index.complete, false);
+  index.offerPage({ before: 'cursor-2', earlier: 'cursor-1', messages: branch[1] });
+  index.update(turns.slice(2), false, true);
+  assert.equal(index.complete, true);
+  assert.deepEqual(index.rows.map(row => row.id), ['answer-1', 'answer-2', 'answer-3']);
+  index.update([turn(3, '-branch')], false, true);
+  assert.equal(index.complete, false);
+});
+
+test('joins unnumbered windows only around shared turns and discards a replaced branch', () => {
+  const index = new ConversationIndex();
+  const window = (...orders: number[]) => orders.map(order => ({ ...turn(order), order: undefined }));
+  index.update(window(1, 2), false, false);
+  index.update(window(5, 6), false, true);
+  assert.deepEqual(index.rows.map(row => row.id), ['answer-5', 'answer-6']);
+  index.update(window(2, 3, 4, 5), false, false);
+  assert.deepEqual(index.rows.map(row => row.id), ['answer-1', 'answer-2', 'answer-3', 'answer-4', 'answer-5', 'answer-6']);
+  index.update([window(3)[0], { ...turn(4, '-edit'), order: undefined }], false, false);
+  assert.deepEqual(index.rows.map(row => row.id), ['answer-1', 'answer-2', 'answer-3', 'answer-4-edit']);
+  assert.equal(index.invalidated('answer-6', 0), true);
+});
+
+test('temporarily unmounted answer bodies do not clear observed history or hide real branch changes', () => {
+  for (const numbered of [true, false]) {
+    const index = new ConversationIndex();
+    const normalized = (item: Turn) => numbered ? item : { ...item, order: undefined };
+    const middle = normalized(turn(2));
+    index.update([normalized(turn(1)), middle, normalized(turn(3))], false, true);
+    index.update([{ ...middle, answer: undefined }], true, false);
+    assert.equal(index.get('answer-3')?.id, 'answer-3');
+    assert.equal(index.invalidated('answer-2', 0), false);
+    index.update([normalized(turn(2, '-edit'))], false, false);
+    assert.equal(index.get('answer-3'), undefined);
+    assert.equal(index.invalidated('answer-2', 0), true);
+  }
+});

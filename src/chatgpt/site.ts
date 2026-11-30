@@ -1,4 +1,5 @@
 import { summarize, type Message, type Turn } from './index.ts';
+import { ConversationNavigation, scrollPosition, scrollToLogical, wait, type ScrollPosition } from './navigation.ts';
 
 const TURN = '[data-turn-key], [data-testid^="conversation-turn-"], [data-turn-id]';
 const USER = '[data-user-message-bubble], [data-message-author-role="user"]';
@@ -68,37 +69,10 @@ function readiness(shell: HTMLElement, button?: HTMLElement): Message['state'] {
 
 function orderFor(shell: HTMLElement): number | undefined {
   const explicit = shell.dataset.turnIndex;
-  const key = shell.querySelector(`[${SEARCH_UNIT}]`)?.getAttribute(SEARCH_UNIT) ?? '';
-  const ordinal = explicit ?? key.match(/(?:^|-)turn-(\d+)/)?.[1]
-    ?? shell.dataset.testid?.match(/^conversation-turn-(\d+)$/)?.[1];
+  // fallback-turn-N search keys can be recycled when ChatGPT changes the mounted window.
+  const ordinal = explicit ?? shell.dataset.testid?.match(/^conversation-turn-(\d+)$/)?.[1];
   if (ordinal != null && /^\d+$/.test(ordinal)) return Number(ordinal);
   return undefined;
-}
-
-interface ScrollPosition { element: HTMLElement; reverse: boolean; max: number; logical: number }
-
-function scrollPosition(element: HTMLElement): ScrollPosition {
-  const reverse = getComputedStyle(element).flexDirection === 'column-reverse';
-  const max = Math.max(0, element.scrollHeight - element.clientHeight);
-  const logical = Math.max(0, Math.min(max, reverse ? max + element.scrollTop : element.scrollTop));
-  return { element, reverse, max, logical };
-}
-
-function scrollToLogical({ element, reverse, max }: ScrollPosition, value: number): void {
-  element.scrollTop = Math.max(0, Math.min(max, value)) - (reverse ? max : 0);
-}
-
-export function wait(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise(resolve => {
-    const timer = window.setTimeout(done, ms);
-    function done() {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', done);
-      resolve();
-    }
-    signal.addEventListener('abort', done, { once: true });
-  });
 }
 
 export class ChatGPTAdapter {
@@ -113,6 +87,24 @@ export class ChatGPTAdapter {
   private observer?: MutationObserver;
   private schedule?: () => void;
   private bodyDirty = new WeakSet<HTMLElement>();
+  readonly navigation = new ConversationNavigation({
+    viewport: () => this.scroller(),
+    body: id => this.body(id),
+    prompts: () => [...this.mounted.values()]
+      .filter(entry => !this.answerIds.has(entry.id) && entry.body.isConnected)
+      .map(({ id, body }) => ({ id, body })),
+    coversViewport: position => {
+      const midpoint = position.top + position.height / 2;
+      return [...this.mounted.values()].some(({ shell }) => {
+        const box = shell.getBoundingClientRect();
+        return box.top <= midpoint && box.bottom >= midpoint;
+      });
+    },
+    windowKey: () => {
+      const keys = [...this.shellKeys];
+      return keys.length ? `${keys.length}:${keys[0]}:${keys.at(-1)}` : '';
+    },
+  });
 
   get id(): string | undefined { return this.current; }
 
@@ -125,6 +117,7 @@ export class ChatGPTAdapter {
       this.shellKeys = new Set();
       this.current = id;
       this.root = undefined;
+      this.navigation.clearFocus();
       this.mounted.clear();
       this.menuOwner = undefined;
       route();
@@ -345,46 +338,6 @@ export class ChatGPTAdapter {
     }
     const documentScroller = document.scrollingElement;
     if (documentScroller instanceof HTMLElement) return scrollPosition(documentScroller);
-  }
-
-  async locate(id: string, signal: AbortSignal, relative: () => { direction: number; ratio?: number }): Promise<boolean> {
-    if (signal.aborted) return false;
-    const scroll = this.scroller();
-    if (!scroll) return this.isMounted(id);
-    let stuck = 0;
-    for (let attempt = 0; attempt < 64 && !signal.aborted; attempt++) {
-      if (this.isMounted(id)) return true;
-      const position = this.scroller();
-      if (!position || position.element !== scroll.element) return false;
-      const { direction, ratio } = relative();
-      const stride = Math.max(220, position.element.clientHeight * 0.88);
-      const next = attempt === 0 && ratio !== undefined ? position.max * ratio
-        : position.logical + (direction || (stuck >= 3 ? 1 : -1)) * stride;
-      scrollToLogical(position, next);
-      await wait(next <= 1 || next >= position.max - 1 ? 320 : 105, signal);
-      if (signal.aborted) return false;
-      const after = this.scroller();
-      stuck = after && Math.abs(position.logical - after.logical) < 2 && position.max === after.max ? stuck + 1 : 0;
-      if (stuck > 6) break;
-    }
-    return !signal.aborted && this.isMounted(id);
-  }
-
-  async loadOlder(signal: AbortSignal): Promise<void> {
-    let stalled = 0;
-    for (let attempt = 0; attempt < 70 && !signal.aborted; attempt++) {
-      const position = this.scroller();
-      if (!position) return;
-      const before = this.members()[0];
-      const next = Math.max(0, position.logical - Math.max(220, position.element.clientHeight * 0.9));
-      scrollToLogical(position, next);
-      await wait(next === 0 ? 420 : 115, signal);
-      const after = this.scroller();
-      if (!after || position.element !== after.element) return;
-      if (next === 0 && after.max === position.max && before === this.members()[0]) stalled++;
-      else stalled = 0;
-      if (stalled >= 3) break;
-    }
   }
 
   editor(): HTMLElement | undefined {

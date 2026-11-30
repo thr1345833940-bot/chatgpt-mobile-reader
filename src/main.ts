@@ -3,7 +3,8 @@ import { AudioEngine, type Playback, type Target } from './audio/engine.ts';
 import { isActivePlayback, SleepTimer, type SleepMode } from './audio/sleep.ts';
 import { PlaybackQueue } from './audio/queue.ts';
 import { ChatGPTAdapter } from './chatgpt/site.ts';
-import { ConversationIndex, type BranchMessage } from './chatgpt/index.ts';
+import type { NavigationTarget } from './chatgpt/navigation.ts';
+import { ConversationIndex, type HistoryUpdate } from './chatgpt/index.ts';
 import { FollowReading } from './reading/follow.ts';
 import { combineQuestions, quoteElement, quoteSelection, ReadingInbox, timeLabel } from './reading/inbox.ts';
 import { TextAudioMapper } from './reading/mapper.ts';
@@ -46,7 +47,7 @@ class MobileReader {
     isCurrent: ticket => this.queue.isCurrent(ticket),
     attach: media => this.engine.attach(media),
     rejected: (ticket, audio, error) => this.engine.rejected(ticket, audio, error),
-    history: (id, branch) => this.nativeHistory(id, branch),
+    history: (id, update) => this.nativeHistory(id, update),
   });
   private sleep = new SleepTimer();
   private sleepTick?: number;
@@ -64,7 +65,7 @@ class MobileReader {
   });
   private ui?: MobileUI;
   private snapshot: Playback = this.engine.snapshot;
-  private pendingBranches = new Map<string, BranchMessage[]>();
+  private pendingHistory = new Map<string, HistoryUpdate[]>();
   private items: InboxItem[] = [];
   private reading?: string;
   private syncing = false;
@@ -73,6 +74,7 @@ class MobileReader {
   private selection?: SavedSelection;
   private movement?: AbortController;
   private scanning = false;
+  private navigating?: NavigationTarget;
   private lastPositionSaved = 0;
   private saveKey?: string;
   private mediaControls = false;
@@ -117,6 +119,8 @@ class MobileReader {
       jump: row => void this.jump(row.userId ?? row.id),
       play: row => { if (row.answer) this.openTrack(row.answer.id); },
       scan: () => void this.scan(),
+      navigate: target => void this.navigate(target),
+      stopNavigation: () => { this.stopMovement(); this.render(); },
       openItem: (item, play) => this.openItem(item, play),
       note: (item, note) => this.note(item, note),
       remove: ids => this.remove(ids),
@@ -149,6 +153,7 @@ class MobileReader {
       if (this.ui?.owns(event) || this.ui?.hasPanel) return;
       this.follow.suspend();
       this.stopMovement();
+      this.adapter.navigation.clearFocus();
       this.queue.cancelLocate();
       this.render();
     };
@@ -189,9 +194,12 @@ class MobileReader {
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => this.ui?.layout(this.adapter.composer()));
   }
 
-  private nativeHistory(id: string, branch: BranchMessage[]): void {
-    this.pendingBranches.set(id, branch);
-    while (this.pendingBranches.size > 2) this.pendingBranches.delete(this.pendingBranches.keys().next().value!);
+  private nativeHistory(id: string, update: HistoryUpdate): void {
+    const buffered = this.pendingHistory.get(id) ?? [];
+    buffered.push(update);
+    this.pendingHistory.delete(id);
+    this.pendingHistory.set(id, buffered.slice(-64));
+    while (this.pendingHistory.size > 2) this.pendingHistory.delete(this.pendingHistory.keys().next().value!);
     if (id === this.adapter.id) this.refresh();
   }
 
@@ -214,10 +222,11 @@ class MobileReader {
     if (this.syncing || !this.adapter.id) return;
     this.syncing = true;
     try {
-      const branch = this.pendingBranches.get(this.adapter.id);
-      if (branch) {
-        this.index.offer(branch);
-        this.pendingBranches.delete(this.adapter.id);
+      const updates = this.pendingHistory.get(this.adapter.id);
+      this.pendingHistory.delete(this.adapter.id);
+      for (const update of updates ?? []) {
+        if (update.kind === 'page') this.index.offerPage(update.page);
+        else this.index.offer(update.branch);
       }
       const page = this.adapter.snapshot();
       this.index.update(page.turns, page.busy, page.newest);
@@ -315,7 +324,7 @@ class MobileReader {
         canRetry, canReturn: Boolean(track), canStart: Boolean(track || bookmark || this.index.rows.some(entry => entry.answer?.state === 'ready')),
         suspended: this.follow.suspended && this.settings.follow !== 'off',
         rows: this.index.rows, playing: track, browsing: this.reading, complete: this.index.complete,
-        scanning: this.scanning, items: this.items, storageAvailable: this.storage.available,
+        scanning: this.scanning, navigating: this.navigating, items: this.items, storageAvailable: this.storage.available,
       });
     });
   }
@@ -401,17 +410,53 @@ class MobileReader {
     this.movement?.abort();
     this.movement = undefined;
     this.scanning = false;
+    this.navigating = undefined;
+  }
+
+  private async navigate(target: NavigationTarget): Promise<void> {
+    this.stopMovement();
+    this.queue.cancelLocate();
+    this.follow.suspend();
+    this.refresh();
+    const controller = new AbortController();
+    this.movement = controller;
+    this.navigating = target;
+    this.render();
+    try {
+      const result = await this.adapter.navigation.go(target, controller.signal, () => this.refresh(), () => {
+        if (!this.index.complete) return false;
+        const row = target === 'start' ? this.index.rows[0] : this.index.rows.at(-1);
+        const id = target === 'start' ? row?.userId ?? row?.id : row?.id;
+        return Boolean(id && this.adapter.isMounted(id));
+      });
+      if (controller.signal.aborted) return;
+      if (result === 'incomplete') this.ui?.message(this.t('navigationIncomplete'));
+      else if (result === 'edge') {
+        const key = target === 'previous' ? 'noPreviousQuestion'
+          : target === 'next' ? 'noNextQuestion'
+            : target === 'end' ? 'reachedEnd'
+              : this.index.complete ? 'reachedStart' : 'reachedLoadedStart';
+        this.ui?.message(this.t(key));
+      }
+    } finally {
+      if (this.movement === controller) { this.stopMovement(); this.refresh(); }
+    }
   }
 
   private async scan(): Promise<void> {
     if (this.scanning) { this.stopMovement(); this.render(); return; }
     this.stopMovement();
+    this.queue.cancelLocate();
+    this.follow.suspend();
+    this.refresh();
+    const anchor = this.adapter.browsing();
     this.scanning = true;
     const controller = new AbortController();
     this.movement = controller;
     this.render();
     try {
-      await this.adapter.loadOlder(controller.signal);
+      await this.adapter.navigation.scan(anchor, controller.signal, () => this.refresh(),
+        () => this.index.complete, id => this.queue.relative(id));
       if (!controller.signal.aborted) this.ui?.message(this.t('historyUpdated'));
     } finally {
       if (this.movement === controller) { this.stopMovement(); this.refresh(); }
@@ -425,7 +470,7 @@ class MobileReader {
     const controller = new AbortController();
     this.movement = controller;
     this.ui?.message(this.t('locateSource'));
-    const found = await this.adapter.locate(id, controller.signal, () => this.queue.relative(id));
+    const found = await this.adapter.navigation.locate(id, controller.signal, () => this.queue.relative(id), () => this.refresh());
     if (controller.signal.aborted) return false;
     this.movement = undefined;
     if (!found) this.ui?.message(this.t('sourceMissing'));
@@ -437,6 +482,7 @@ class MobileReader {
     this.render();
     const found = await this.position(id);
     if (!found) return false;
+    this.adapter.navigation.clearFocus();
     const body = this.adapter.body(id);
     const target = body && item?.quote ? quoteElement(body, item.quote)
       : body && item?.seconds !== undefined && this.snapshot.ticket?.id === id

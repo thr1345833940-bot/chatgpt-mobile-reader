@@ -1,3 +1,5 @@
+import { keepObservedMessages, ObservedWindows, turnReplaced } from './windows.ts';
+
 export interface Message {
   id: string;
   nativeId?: string;
@@ -39,12 +41,104 @@ export function summarize(text: string): string {
   return clean.length > 130 ? clean.slice(0, 129) + '…' : clean;
 }
 
+function visibleMessage(message: JsonRecord | undefined, id: string): BranchMessage | undefined {
+  const role = record(message?.author)?.role;
+  const metadata = record(message?.metadata);
+  if ((role !== 'user' && role !== 'assistant') || metadata?.is_visually_hidden_from_conversation
+      || metadata?.is_user_system_message || (message?.recipient && message.recipient !== 'all')
+      || (message?.channel && message.channel !== 'final')) return;
+  const parts = record(message?.content)?.parts;
+  let sample = '';
+  if (Array.isArray(parts)) {
+    for (const part of parts) {
+      if (typeof part === 'string') sample += part.slice(0, 650 - sample.length) + ' ';
+      if (sample.length >= 650) break;
+    }
+  }
+  const text = summarize(sample);
+  if (role === 'assistant' && !text) return;
+  const status = message?.status;
+  const state = status === 'in_progress' || status === 'streaming' ? 'generating'
+    : status === 'failed' || status === 'cancelled' ? 'unavailable' : 'ready';
+  return { id, nativeId: id, text, role, state };
+}
+
+export interface MessagePage {
+  before: string | null;
+  earlier?: string | null;
+  messages: BranchMessage[];
+}
+
+export type HistoryUpdate =
+  | { kind: 'branch'; branch: BranchMessage[] }
+  | { kind: 'page'; page: MessagePage };
+
+/** Accept the older-page cursor and the explicit end flag used by the native message list. */
+export function parseMessagePage(value: unknown, before: string | null): MessagePage | undefined {
+  const wrapper = record(value);
+  const page = record(wrapper?.data) ?? wrapper;
+  if (!Array.isArray(page?.messages) || page.messages.length > 6_000) return;
+  const info = record(page.page_info ?? page.pageInfo);
+  if (!info) return;
+  const hasEarlier = info.has_previous_page ?? info.hasPreviousPage;
+  const cursor = info.start_cursor ?? info.startCursor;
+  const earlier = hasEarlier === false ? null
+    : hasEarlier === true && typeof cursor === 'string' && cursor && cursor !== before ? cursor : undefined;
+  const entries = page.messages.flatMap(raw => {
+    const message = record(raw);
+    if (typeof message?.id !== 'string' || !message.id) return [];
+    const parsed = visibleMessage(message, message.id);
+    return parsed ? [{ parsed, time: message.create_time }] : [];
+  });
+  if (entries.every(entry => typeof entry.time === 'number' && Number.isFinite(entry.time))) {
+    entries.sort((a, b) => Number(a.time) - Number(b.time));
+  }
+  return { before, earlier, messages: entries.map(entry => entry.parsed) };
+}
+
+interface NativePath {
+  branch: BranchMessage[];
+  positions: Map<string, number>;
+  complete: boolean;
+}
+
+function nativePath(branch: BranchMessage[], complete: boolean): NativePath {
+  return { branch, positions: new Map(branch.map((message, index) => [message.id, index])), complete };
+}
+
+function joinMessagePages(pages: Map<string | null, MessagePage>): NativePath | undefined {
+  const chain: MessagePage[] = [];
+  const visited = new Set<string | null>();
+  let cursor: string | null = null;
+  let complete = false;
+  while (!visited.has(cursor)) {
+    visited.add(cursor);
+    const page = pages.get(cursor);
+    if (!page) break;
+    chain.push(page);
+    if (page.earlier === null) { complete = true; break; }
+    if (page.earlier === undefined) break;
+    cursor = page.earlier;
+  }
+  const branch: BranchMessage[] = [];
+  const ids = new Set<string>();
+  for (const page of chain.reverse()) {
+    for (const message of page.messages) {
+      if (ids.has(message.id)) continue;
+      ids.add(message.id);
+      branch.push(message);
+      if (branch.length >= 12_000) return nativePath(branch, false);
+    }
+  }
+  return branch.length ? nativePath(branch, complete) : undefined;
+}
+
 /** Use only a proven parent chain on the current native branch. */
 export function parseBranch(value: unknown): BranchMessage[] | undefined {
   const envelope = record(value);
   const graph = record(envelope?.data) ?? record(envelope?.conversation) ?? envelope;
   const mapping = record(graph?.mapping);
-  const current = graph?.current_node ?? graph?.currentNode;
+  const current = graph?.current_node ?? graph?.currentNode ?? graph?.current_node_id;
   if (!mapping || typeof current !== 'string') return;
 
   const branch: BranchMessage[] = [];
@@ -56,26 +150,8 @@ export function parseBranch(value: unknown): BranchMessage[] | undefined {
     const node: JsonRecord | undefined = record(mapping[key]);
     if (!node || (node.parent !== null && typeof node.parent !== 'string')) return;
     const message = record(node.message);
-    const role = record(message?.author)?.role;
-    const hidden = record(message?.metadata)?.is_visually_hidden_from_conversation;
-    const content = record(message?.content);
-    let sample = '';
-    if (Array.isArray(content?.parts)) {
-      for (const part of content.parts) {
-        if (typeof part === 'string') sample += part.slice(0, 650 - sample.length) + ' ';
-        if (sample.length >= 650) break;
-      }
-    }
-    const text = summarize(sample);
-    const display = !hidden && (!message?.recipient || message.recipient === 'all')
-      && (!message?.channel || message.channel === 'final');
-    if (display && (role === 'user' || (role === 'assistant' && text))) {
-      const id = typeof message?.id === 'string' ? message.id : key;
-      const status = message?.status;
-      const state = status === 'in_progress' || status === 'streaming' ? 'generating'
-        : status === 'failed' || status === 'cancelled' ? 'unavailable' : 'ready';
-      branch.push({ id, nativeId: id, text, role, state });
-    }
+    const parsed = visibleMessage(message, typeof message?.id === 'string' ? message.id : key);
+    if (parsed) branch.push(parsed);
     key = node.parent;
   }
   return branch.reverse();
@@ -124,19 +200,12 @@ function addRows(items: Turn[], mounted: Set<string>, busy: boolean): Row[] {
   return rows;
 }
 
-function changed(before: Turn, after: Turn): boolean {
-  if (before.key !== after.key) return true;
-  if (before.user && after.user && (before.user.id !== after.user.id || before.user.text !== after.user.text)) return true;
-  if (!before.answer || !after.answer) return Boolean(before.answer && after.user);
-  if (before.answer.id !== after.answer.id) return true;
-  return before.answer.state === 'ready' && after.answer.state === 'ready'
-    && before.answer.text !== after.answer.text;
-}
-
 export class ConversationIndex {
   private observed = new Map<number, Turn>();
-  private branch?: BranchMessage[];
-  private graphPositions?: Map<string, number>;
+  private windows = new ObservedWindows();
+  private graph?: NativePath;
+  private pages = new Map<string | null, MessagePage>();
+  private paged?: NativePath;
   private invalid = new Map<string, number>();
   private lastConfirmed?: string;
   revision = 0;
@@ -146,7 +215,8 @@ export class ConversationIndex {
 
   reset(): void {
     this.observed.clear();
-    this.branch = this.graphPositions = undefined;
+    this.windows.clear();
+    this.dropNativeHistory();
     this.invalid.clear();
     this.lastConfirmed = undefined;
     this.revision = 0;
@@ -155,64 +225,101 @@ export class ConversationIndex {
   }
 
   offer(branch: BranchMessage[]): void {
-    this.branch = branch;
-    this.graphPositions = new Map(branch.map((message, index) => [message.id, index]));
+    this.graph = nativePath(branch, true);
+  }
+
+  offerPage(page: MessagePage): void {
+    this.pages.set(page.before, page);
+    if (this.pages.size > 64) {
+      const oldestRequest = [...this.pages.keys()].find(cursor => cursor !== null);
+      if (oldestRequest !== undefined) this.pages.delete(oldestRequest);
+    }
+    this.paged = joinMessagePages(this.pages);
+  }
+
+  private dropNativeHistory(): void {
+    this.graph = this.paged = undefined;
+    this.pages.clear();
+  }
+
+  private invalidate(removed: Iterable<Turn>, visible: Message[]): void {
+    this.revision++;
+    const visibleById = new Map(visible.map(message => [message.id, message]));
+    for (const old of removed) {
+      const current = old.answer && visibleById.get(old.answer.id);
+      if (old.answer && (!current || (old.answer.state === 'ready' && old.answer.text !== current.text))) {
+        this.invalid.set(old.answer.id, this.revision);
+        if (old.answer.id === this.lastConfirmed) this.lastConfirmed = undefined;
+      }
+    }
+    while (this.invalid.size > 4000) this.invalid.delete(this.invalid.keys().next().value!);
+    this.dropNativeHistory();
   }
 
   update(turns: Turn[], busy: boolean, newest: boolean): void {
     this.busy = busy;
     const visible = turns.flatMap(turn => [turn.user, turn.answer].filter((item): item is Message => Boolean(item)));
     const ids = new Set(visible.map(message => message.id));
-    const ordered = turns.every((turn, index) => turn.order !== undefined
+    const ordered = turns.length > 0 && turns.every((turn, index) => turn.order !== undefined
       && (index === 0 || turn.order > turns[index - 1].order!));
     if (ordered) {
       const changedAt = turns.find(turn => {
         const previous = this.observed.get(turn.order!);
-        return previous && changed(previous, turn);
+        return previous && turnReplaced(previous, turn);
       })?.order;
       if (changedAt !== undefined) {
-        this.revision++;
         const stillMounted = new Set(turns.map(turn => turn.order));
-        const visibleById = new Map(visible.map(message => [message.id, message]));
+        const replaced: Turn[] = [];
         for (const [position, old] of this.observed) {
           if (position < changedAt) continue;
-          const current = old.answer && visibleById.get(old.answer.id);
-          if (old.answer && (!current || (old.answer.state === 'ready' && old.answer.text !== current.text))) {
-            this.invalid.set(old.answer.id, this.revision);
-            if (old.answer.id === this.lastConfirmed) this.lastConfirmed = undefined;
-          }
+          replaced.push(old);
           if (!stillMounted.has(position)) this.observed.delete(position);
         }
-        this.branch = this.graphPositions = undefined;
+        this.invalidate(replaced, visible);
       }
-      for (const turn of turns) this.observed.set(turn.order!, turn);
-      // Limit stale, detached metadata in exceptionally large chats.
+      for (const turn of turns) {
+        const position = turn.order!;
+        const old = changedAt !== undefined && position >= changedAt ? undefined : this.observed.get(position);
+        this.observed.set(position, keepObservedMessages(old, turn));
+      }
       while (this.observed.size > 4000) this.observed.delete(this.observed.keys().next().value!);
-      while (this.invalid.size > 4000) this.invalid.delete(this.invalid.keys().next().value!);
+    } else if (turns.length) {
+      const discarded = this.windows.observe(turns);
+      if (discarded.length) this.invalidate(discarded, visible);
     }
 
-    if (newest && !busy && turns.length) this.lastConfirmed = [...turns].reverse().find(turn => turn.answer)?.answer?.id;
-    const positions = this.graphPositions;
-    const matches = visible.map(message => positions?.get(message.nativeId ?? message.id) ?? -1);
-    const aligned = matches.length > 0 && matches.every((position, index) => position >= 0
-      && (index === 0 || position > matches[index - 1]));
-    if (positions && visible.some((message, index) => message.nativeId && matches[index] < 0)) {
-      this.branch = this.graphPositions = undefined;
-    }
+    // A virtualizer may temporarily expose no turns between windows.
+    if (!visible.length) return;
+    if (newest && !busy) this.lastConfirmed = [...turns].reverse().find(turn => turn.answer)?.answer?.id;
+    const source = ordered ? [...this.observed.values()].sort((first, second) => first.order! - second.order!)
+      : this.windows.current;
 
-    this.complete = Boolean(this.branch && aligned && !busy);
-    if (this.complete && this.branch) {
+    if (this.graph && visible.some(message => message.nativeId && !this.graph?.positions.has(message.nativeId))) {
+      this.graph = undefined;
+    }
+    const path = [this.graph, this.paged].find(candidate => {
+      if (!candidate) return false;
+      let previous = -1;
+      return visible.every(message => {
+        const position = candidate.positions.get(message.nativeId ?? message.id);
+        if (position === undefined || position <= previous) return false;
+        previous = position;
+        return true;
+      });
+    });
+
+    this.complete = Boolean(path?.complete && !busy);
+    // Keep DOM rows if the loaded pages cover less of the branch than the scroll scan.
+    if (path && !busy && (path.complete || source.every(turn => [turn.user, turn.answer]
+      .every(message => !message || path.positions.has(message.nativeId ?? message.id))))) {
       const byId = new Map(visible.map(message => [message.id, message]));
-      const path = this.branch.map((message, order): Turn => ({
+      const pathTurns = path.branch.map((message, order): Turn => ({
         key: message.id, order,
         [message.role === 'user' ? 'user' : 'answer']: byId.get(message.id) ?? message,
       }));
-      this.rows = addRows(path, ids, busy);
+      this.rows = addRows(pathTurns, ids, busy);
       return;
     }
-
-    const source = ordered && this.observed.size
-      ? [...this.observed.values()].sort((first, second) => first.order! - second.order!) : turns;
     this.rows = addRows(source, ids, busy);
   }
 

@@ -32,16 +32,20 @@
   const destructive = params.has('destructive');
   const older = params.has('paged');
   const legacy = params.has('legacy');
+  const localIndex = params.has('local-index');
+  const pageApi = params.has('page-api');
+  const pageDelay = Number(params.get('page-delay') || 0);
+  const windowDelay = Number(params.get('window-delay') || 0);
   const seconds = Number(params.get('seconds') || 14);
   const articleHeight = 345;
   const draft = document.querySelector('form');
   let conversation = location.pathname.split('/').at(-1);
-  let scroller, feed, active, lastWindow;
+  let scroller, feed, active, lastWindow, pageTimer, windowTimer;
   let loaded = older ? Math.min(count, 15) : count;
   let generating = params.has('generating') ? count - 1 : -1;
   let variants = new Map();
   let blockCount = 0;
-  const stats = { requests: [], plays: [], submitted: 0, overlap: 0 };
+  const stats = { history: [], requests: [], plays: [], submitted: 0, overlap: 0 };
   const allAudio = new Set();
   draft.onsubmit = event => { event.preventDefault(); stats.submitted++; };
 
@@ -103,7 +107,7 @@
   }
   function action(id) { void startAudio(id).catch(() => {}); }
 
-  function renderTurn(chat, index) {
+  function renderTurn(chat, index, first) {
     const key = chat + '-turn' + index;
     const author = aid(chat, index);
     const article = document.createElement('article');
@@ -111,12 +115,13 @@
       article.dataset.testid = 'conversation-turn-' + index;
       article.dataset.turnId = key;
     } else article.dataset.turnKey = key;
-    article.dataset.turnIndex = String(index);
+    if (!localIndex) article.dataset.turnIndex = String(index);
+    const ordinal = localIndex ? index - first : index;
     const prompt = document.createElement('div');
     if (legacy) { prompt.dataset.messageAuthorRole = 'user'; prompt.dataset.messageId = pid(chat, index); }
     else {
       prompt.dataset.userMessageBubble = '';
-      prompt.dataset.chatgptSearchUnitKey = 'fallback-turn-' + index + ':0:user';
+      prompt.dataset.chatgptSearchUnitKey = 'fallback-turn-' + ordinal + ':0:user';
       prompt.dataset.chatgptSearchMessageIds = pid(chat, index);
     }
     prompt.textContent = title(chat, index);
@@ -124,7 +129,7 @@
     if (legacy) { answer.dataset.messageAuthorRole = 'assistant'; answer.dataset.messageId = author; }
     else {
       answer.dataset.markdownTextStyle = 'assistant-message';
-      answer.dataset.chatgptSearchUnitKey = 'fallback-turn-' + index + ':1:assistant';
+      answer.dataset.chatgptSearchUnitKey = 'fallback-turn-' + ordinal + ':1:assistant';
       answer.dataset.chatgptSearchMessageIds = author;
     }
     answer.dataset.chatgptSelectionConversationId = chat;
@@ -183,14 +188,34 @@
     lastWindow = key;
     const turns = [];
     for (let index = first; index < end; index++) {
-      const turn = renderTurn(conversation, index);
+      const turn = renderTurn(conversation, index, first);
       if (virtual) { turn.style.top = ((index - minimum) * articleHeight) + 'px'; turn.style.height = articleHeight + 'px'; }
       turns.push(turn);
     }
     feed.replaceChildren(...turns);
   }
 
+  function requestHistoryPage(chat, before) {
+    const search = new URLSearchParams({ turns: count, num_turns: before === undefined ? 15 : 17 });
+    if (before !== undefined) search.set('before', before);
+    stats.history.push(before ?? null);
+    return fetch('/backend-api/conversations/' + chat + '/messages?' + search).then(response => response.json());
+  }
+
+  function prepend(chat, element, olderLoaded) {
+    if (conversation !== chat || scroller !== element) return;
+    const before = loaded;
+    loaded = olderLoaded;
+    feed.style.height = loaded * articleHeight + 'px';
+    if (!reverse) scroller.scrollTop += (loaded - before) * articleHeight;
+    renderWindow();
+  }
+
   function thread(chat) {
+    clearTimeout(pageTimer);
+    clearTimeout(windowTimer);
+    pageTimer = windowTimer = undefined;
+    loaded = older ? Math.min(count, 15) : count;
     scroller = document.createElement('div');
     scroller.className = 'thread-scroll-container' + (reverse ? ' reverse' : '');
     scroller.dataset.conversationId = chat;
@@ -207,14 +232,32 @@
       draft.append(stop);
     }
     renderWindow(true);
+    const element = scroller;
+    let fetchingOlder = false;
+    if (pageApi) void requestHistoryPage(chat);
     scroller.onscroll = () => {
-      if (older && logical() <= 2 && loaded < count) {
-        const before = loaded;
-        loaded = Math.min(count, loaded + 17);
-        feed.style.height = loaded * articleHeight + 'px';
-        if (!reverse) scroller.scrollTop += (loaded - before) * articleHeight;
+      if (scroller !== element) return;
+      if (older && logical() <= 2 && loaded < count && !fetchingOlder) {
+        const load = () => {
+          pageTimer = undefined;
+          if (scroller !== element || logical() > 2) return;
+          const next = Math.min(count, loaded + 17);
+          if (pageApi) {
+            fetchingOlder = true;
+            void requestHistoryPage(chat, count - loaded)
+              .then(() => prepend(chat, element, next)).finally(() => { fetchingOlder = false; });
+          } else prepend(chat, element, next);
+        };
+        if (!pageDelay) load();
+        else if (pageTimer === undefined) pageTimer = setTimeout(load, pageDelay);
+      } else if (pageTimer !== undefined) {
+        clearTimeout(pageTimer);
+        pageTimer = undefined;
       }
-      renderWindow();
+      if (windowDelay) {
+        clearTimeout(windowTimer);
+        windowTimer = setTimeout(() => { if (scroller === element) renderWindow(); }, windowDelay);
+      } else renderWindow();
     };
   }
 
