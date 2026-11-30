@@ -4,11 +4,15 @@ import type { Playback } from '../audio/engine.ts';
 import type { NavigationTarget } from '../chatgpt/navigation.ts';
 import type { Row } from '../chatgpt/index.ts';
 import { timeLabel } from '../reading/inbox.ts';
-import { FONT_SCALES, RATES, type InboxItem, type Settings } from '../reading/storage.ts';
+import { FONT_SCALES, RATES, type BallPosition, type InboxItem, type Settings } from '../reading/storage.ts';
 import styles from './reader.css';
 
 const HISTORY_PANEL = '__chatgptMobileReaderPanel';
+const BALL_SIZE = 48;
 type Panel = 'toc' | 'inbox';
+
+interface PageChrome { header?: HTMLElement; composer?: HTMLElement }
+interface BallDrag { id: number; x: number; y: number; offset: number; position?: BallPosition }
 
 interface Actions {
   toggle(): void;
@@ -20,6 +24,8 @@ interface Actions {
   debug(on: boolean): void;
   language(preference: LanguagePreference): void;
   fontScale(scale: Settings['fontScale']): void;
+  playerMode(mode: Settings['playerMode']): void;
+  moveBall(position: BallPosition): void;
   startSleep(minutes: number, mode: SleepMode): void;
   cancelSleep(): void;
   returnTo(): void;
@@ -49,6 +55,7 @@ export interface View {
   sleep: SleepView;
   status: string;
   canRetry: boolean;
+  locating: boolean;
   canReturn: boolean;
   canStart: boolean;
   suspended: boolean;
@@ -62,7 +69,7 @@ export interface View {
   storageAvailable: boolean;
 }
 
-function button(label: string, action: () => void, className = ''): HTMLButtonElement {
+function button(label: string, action: (event: MouseEvent) => void, className = ''): HTMLButtonElement {
   const node = document.createElement('button');
   node.textContent = label;
   node.type = 'button';
@@ -105,6 +112,7 @@ export class MobileUI {
   private root = this.host.attachShadow({ mode: 'open' });
   private panelId = crypto.randomUUID();
   private bar!: HTMLElement;
+  private ball!: HTMLButtonElement;
   private expanded!: HTMLElement;
   private dialog!: HTMLDialogElement;
   private toc!: HTMLElement;
@@ -129,8 +137,12 @@ export class MobileUI {
   private rowSource?: Row[];
   private signature = '';
   private dragging = false;
-  private composer?: HTMLElement;
-  private measure = new ResizeObserver(() => this.layout(this.composer));
+  private chrome: PageChrome = {};
+  private ballDrag?: BallDrag;
+  private suppressBallClick = false;
+  private ballBounds = { x: 0, width: 0, top: 0, travel: 0 };
+  private playerFocus?: Settings['playerMode'];
+  private measure = new ResizeObserver(() => this.layout());
 
   constructor(actions: Actions, locale: Locale) {
     this.actions = actions;
@@ -147,6 +159,7 @@ export class MobileUI {
     }
 
     const bar = element('section', 'bar');
+    bar.id = 'reader-player';
     bar.setAttribute('aria-label', 'ChatGPT Mobile Reader');
     bar.hidden = true;
     const expanded = element('div', 'expanded');
@@ -168,7 +181,15 @@ export class MobileUI {
     const progress = element('div', 'progress-mini');
     progress.setAttribute('aria-hidden', 'true');
     progress.append(element('span'));
-    bar.append(expanded, this.makeNavigation(), compactRow, progress);
+    bar.append(compactRow, this.makeNavigation(), expanded, progress);
+
+    const ball = button('♫', event => {
+      if (!this.suppressBallClick || event.detail === 0) this.changePlayer('bar');
+      this.suppressBallClick = false;
+    }, 'ball');
+    ball.hidden = true;
+    ball.setAttribute('aria-controls', bar.id);
+    this.ball = ball;
 
     const sheet = element('dialog', 'sheet');
     sheet.setAttribute('aria-labelledby', 'sheet-title');
@@ -190,7 +211,7 @@ export class MobileUI {
     selection.hidden = true;
     const toast = statusElement('toast');
     toast.hidden = true;
-    this.root.append(bar, sheet, selection, toast);
+    this.root.append(bar, ball, sheet, selection, toast);
     this.bar = this.read('.bar');
     this.expanded = this.read('.expanded');
     this.dialog = this.read('.sheet');
@@ -207,7 +228,7 @@ export class MobileUI {
       title.setAttribute('aria-expanded', String(!this.expanded.hidden));
       if (this.expanded.hidden) this.navigationOpen = false;
       this.renderNavigation(this.view?.navigating);
-      this.layout(this.composer);
+      this.layout();
     });
     const compact = this.read('.compact');
     const toggle = button('▶', this.actions.toggle, 'main-play primary');
@@ -218,12 +239,14 @@ export class MobileUI {
         this.navigationOpen = false;
       } else this.navigationOpen = !this.navigationOpen;
       this.renderNavigation(this.view?.navigating);
-      this.layout(this.composer);
+      this.layout();
     }, 'entry navigation-toggle');
     navigationToggle.setAttribute('aria-controls', 'reader-navigation');
     navigationToggle.setAttribute('aria-expanded', 'false');
     compact.append(toggle, navigationToggle, button('', () => this.open('toc'), 'entry toc-button'),
-      button(this.t('inbox'), () => this.open('inbox'), 'entry inbox-button'));
+      button(this.t('inbox'), () => this.open('inbox'), 'entry inbox-button'),
+      button('−', () => this.changePlayer('ball'), 'minimize'));
+    this.installBallDrag();
 
     const transport = this.read('.transport');
     transport.append(
@@ -307,13 +330,67 @@ export class MobileUI {
     this.selectionBar.addEventListener('pointerdown', event => event.preventDefault());
     window.addEventListener('popstate', () => this.onBack());
     this.measure.observe(this.bar);
-    window.addEventListener('resize', () => this.layout(this.composer), { passive: true });
-    window.visualViewport?.addEventListener('resize', () => this.layout(this.composer), { passive: true });
-    window.visualViewport?.addEventListener('scroll', () => this.layout(this.composer), { passive: true });
-    document.addEventListener('focusin', () => this.layout(this.composer));
-    document.addEventListener('focusout', () => requestAnimationFrame(() => this.layout(this.composer)));
+    window.addEventListener('resize', () => this.layout(), { passive: true });
+    window.visualViewport?.addEventListener('resize', () => this.layout(), { passive: true });
+    window.visualViewport?.addEventListener('scroll', () => this.layout(), { passive: true });
+    document.addEventListener('focusin', () => this.layout());
+    document.addEventListener('focusout', () => requestAnimationFrame(() => this.layout()));
     this.localize();
     document.body.append(this.host);
+  }
+
+  private changePlayer(mode: Settings['playerMode']): void {
+    if (mode === 'ball') {
+      this.expanded.hidden = true;
+      this.navigationOpen = false;
+      this.read('.title').setAttribute('aria-expanded', 'false');
+    }
+    this.playerFocus = mode;
+    this.actions.playerMode(mode);
+  }
+
+  private positionBall(position: BallPosition | undefined): void {
+    if (!position) return;
+    const { top, travel } = this.ballBounds;
+    this.ball.dataset.side = position.side;
+    this.ball.style.setProperty('--ball-top', `${top + position.fraction * travel}px`);
+  }
+
+  private installBallDrag(): void {
+    this.ball.addEventListener('pointerdown', event => {
+      if (!event.isPrimary || event.button !== 0) return;
+      this.suppressBallClick = false;
+      this.ballDrag = {
+        id: event.pointerId, x: event.clientX, y: event.clientY,
+        offset: event.clientY - this.ball.getBoundingClientRect().top,
+      };
+      this.ball.setPointerCapture(event.pointerId);
+    });
+    this.ball.addEventListener('pointermove', event => {
+      const drag = this.ballDrag;
+      if (!drag || drag.id !== event.pointerId
+          || (!drag.position && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 7)) return;
+      const { x, width, top, travel } = this.ballBounds;
+      drag.position = {
+        side: event.clientX < x + width / 2 ? 'left' : 'right',
+        fraction: travel ? Math.min(1, Math.max(0, (event.clientY - drag.offset - top) / travel)) : 0,
+      };
+      this.positionBall(drag.position);
+    });
+    this.ball.addEventListener('pointerup', event => {
+      const drag = this.ballDrag;
+      if (!drag || drag.id !== event.pointerId) return;
+      this.ballDrag = undefined;
+      if (drag.position) {
+        this.suppressBallClick = true;
+        this.actions.moveBall(drag.position);
+      }
+    });
+    this.ball.addEventListener('lostpointercapture', () => {
+      if (!this.ballDrag) return;
+      this.ballDrag = undefined;
+      this.positionBall(this.view?.settings.ball);
+    });
   }
 
   private makeNavigation(): HTMLElement {
@@ -415,6 +492,10 @@ export class MobileUI {
     choiceLabel(this.read('.follow'), this.t('follow'));
     choiceLabel(this.read('.language'), this.t('language'));
     choiceLabel(this.read('.font-scale'), this.t('fontScale'));
+    const minimize = this.read<HTMLButtonElement>('.minimize');
+    minimize.title = this.t('collapsePlayer');
+    choiceLabel(minimize, minimize.title);
+    choiceLabel(this.ball, this.t('openPlayer'));
     text(this.read('.timer-error'), '');
     text(this.closeButton, this.t('close'));
     text(this.selectPlayButton, this.t('playNear'));
@@ -426,31 +507,51 @@ export class MobileUI {
   }
 
   get hasPanel(): boolean { return Boolean(this.panel); }
+  get isComposing(): boolean { return Boolean(this.chrome.composer?.contains(document.activeElement)); }
 
   owns(event: Event): boolean { return event.composedPath().includes(this.host); }
 
-  layout(composer?: HTMLElement): void {
-    if (this.composer !== composer) {
-      if (this.composer) this.measure.unobserve(this.composer);
-      this.composer = composer;
-      if (composer) this.measure.observe(composer);
+  readingObstruction(): number {
+    if (this.bar.hidden) return 0;
+    const bottom = this.bar.getBoundingClientRect().bottom;
+    if (!this.view?.navigating) return bottom;
+    // A jump should align below the controls that remain after its progress row closes.
+    return bottom - Math.max(0, this.read('.navigation-progress').getBoundingClientRect().bottom
+      - this.read('.navigation-actions').getBoundingClientRect().bottom);
+  }
+
+  layout(chrome = this.chrome): void {
+    for (const part of ['composer', 'header'] as const) {
+      const prior = this.chrome[part];
+      const next = chrome[part];
+      if (prior === next) continue;
+      if (prior) this.measure.unobserve(prior);
+      if (next) this.measure.observe(next);
     }
+    this.chrome = chrome;
     const viewport = window.visualViewport;
     const height = viewport?.height ?? innerHeight;
     const width = viewport?.width ?? innerWidth;
     const x = viewport?.offsetLeft ?? 0;
-    const bottom = Math.max(0, innerHeight - (viewport?.offsetTop ?? 0) - height);
-    const composerTop = composer?.getBoundingClientRect().top ?? innerHeight;
-    const nativeInput = Boolean(composer?.contains(document.activeElement));
-    const obstruction = composerTop >= 0 ? innerHeight - composerTop : 0;
-    this.bar.hidden = !this.view?.id || (width < 760 && nativeInput) || obstruction > height * 0.72;
+    const y = viewport?.offsetTop ?? 0;
+    const viewportBottom = y + height;
+    const header = chrome.header?.getBoundingClientRect();
+    const composer = chrome.composer?.getBoundingClientRect();
+    const top = Math.max(y + 6, (header?.height ? header.bottom : y + 52) + 6);
+    const bottom = Math.min(viewportBottom, composer && composer.bottom > y ? composer.top : viewportBottom) - 8;
+    const visible = Boolean(this.view?.id) && bottom - top >= BALL_SIZE + 4 && !(width < 760 && this.isComposing);
+    this.bar.hidden = !visible || this.view?.settings.playerMode === 'ball';
+    this.ball.hidden = !visible || this.view?.settings.playerMode !== 'ball';
+    this.ballBounds = { x, width, top, travel: Math.max(0, bottom - top - BALL_SIZE) };
+    this.positionBall(this.ballDrag?.position ?? this.view?.settings.ball);
     this.host.style.setProperty('--vw', `${width}px`);
     this.host.style.setProperty('--vh', `${height}px`);
     this.host.style.setProperty('--vx', `${x}px`);
-    this.host.style.setProperty('--vb', `${bottom}px`);
-    this.host.style.setProperty('--dock', `${Math.max(bottom, obstruction)}px`);
-    const barTop = this.bar.hidden ? innerHeight - Math.max(bottom, obstruction) : this.bar.getBoundingClientRect().top;
-    this.host.style.setProperty('--above-bar', `${Math.min(innerHeight - 55, Math.max(8, innerHeight - barTop + 6))}px`);
+    this.host.style.setProperty('--vy', `${y}px`);
+    this.host.style.setProperty('--vb', `${Math.max(0, innerHeight - viewportBottom)}px`);
+    this.host.style.setProperty('--player-top', `${top}px`);
+    this.host.style.setProperty('--player-bottom', `${bottom}px`);
+    this.host.style.setProperty('--hint-bottom', `${Math.min(innerHeight - y - 55, Math.max(8, innerHeight - bottom))}px`);
     const pageMode = document.documentElement.dataset.theme ?? document.body?.dataset.theme;
     const classes = document.documentElement.classList;
     this.host.toggleAttribute('data-dark', pageMode === 'dark' || classes.contains('dark')
@@ -472,15 +573,21 @@ export class MobileUI {
       this.selected.clear();
       this.rowKey = this.drawerKey = '';
       if (this.panel) this.dismiss();
-      this.layout(this.composer);
     }
     const state = view.state;
-    const live = ['playing', 'loading', 'buffering'].includes(state.phase);
+    const live = view.locating || ['playing', 'loading', 'buffering'].includes(state.phase);
     const action = live ? this.t('pause') : view.canRetry || state.phase === 'blocked' ? this.t('resume') : this.t('play');
     text(this.read('.title strong'), view.title);
     const sleepStatus = this.sleepStatus(view.sleep);
     const status = view.sleep.kind === 'stopped' && !state.fault ? sleepStatus : view.status || sleepStatus;
-    text(this.read('.title small'), status || (state.ticket ? timeLabel(state.position) : this.t('expand')));
+    const elapsed = state.ticket ? timeLabel(state.position) : '';
+    const modeStatus = view.settings.continuous
+      ? elapsed ? `${this.t('continuous')} · ${elapsed}` : this.t('continuousReady')
+      : elapsed || this.t('expand');
+    text(this.read('.title small'), status || modeStatus);
+    this.ball.dataset.state = state.phase === 'blocked' || state.fault ? 'alert'
+      : live ? 'active' : 'idle';
+    this.ball.title = status || this.t('openPlayer');
     text(this.read('.timer-summary'), sleepStatus);
     this.read<HTMLButtonElement>('.timer-cancel').disabled = view.sleep.kind === 'off';
     if (previous?.settings.sleepMinutes !== view.settings.sleepMinutes) {
@@ -529,6 +636,13 @@ export class MobileUI {
     mode.setAttribute('aria-pressed', String(view.settings.continuous));
     text(mode, view.settings.continuous ? this.t('continuous') : this.t('single'));
     this.renderNavigation(view.navigating);
+    if (previous?.id !== view.id || previous?.settings.playerMode !== view.settings.playerMode
+        || previous?.settings.ball !== view.settings.ball) this.layout();
+    if (this.playerFocus) {
+      const target = this.playerFocus === 'ball' ? this.ball : this.read<HTMLButtonElement>('.title');
+      if (!target.closest('[hidden]')) target.focus({ preventScroll: true });
+      this.playerFocus = undefined;
+    }
     if (this.panel === 'toc') this.renderToc(view);
     if (this.panel === 'inbox') this.renderInbox(view);
   }

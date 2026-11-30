@@ -133,4 +133,9 @@ export const traditional = {
   noPreviousQuestion: "目前可載入的範圍內沒有更早的提問。",
   noNextQuestion: "目前可載入的範圍內沒有更晚的提問。",
   navigationIncomplete: "定位尚未完成，可以再試一次。",
+  noticeNextScan: "正在等待網頁載入下一則回答…",
+  checkingEnd: "正在確認朗讀結束…",
+  collapsePlayer: "收起為浮動球",
+  openPlayer: "開啟閱讀器",
+  continuousReady: "連續朗讀已開啟 · 點播放開始",
 } satisfies Catalog;

@@ -30,6 +30,8 @@
   const long = params.has('long');
   const menu = params.has('menu');
   const destructive = params.has('destructive');
+  const clearAtEnd = params.get('clear-at-end');
+  const windowSize = Number(params.get('window-size') || 11);
   const older = params.has('paged');
   const legacy = params.has('legacy');
   const localIndex = params.has('local-index');
@@ -89,15 +91,18 @@
       stats.plays.push(id);
       if ([...allAudio].filter(media => !media.paused && !media.ended).length > 1) stats.overlap++;
     });
-    if (destructive) {
+    const clear = () => {
+      controller.abort();
+      audio.removeAttribute('src');
+      audio.load();
+      URL.revokeObjectURL(objectUrl);
+    };
+    if (destructive || clearAtEnd === 'pause') {
       audio.addEventListener('pause', () => {
-        if (audio.ended) return;
-        controller.abort();
-        audio.removeAttribute('src');
-        audio.load();
-        URL.revokeObjectURL(objectUrl);
+        if (clearAtEnd === 'pause' ? audio.ended : !audio.ended) clear();
       }, { once: true });
     }
+    if (clearAtEnd === 'ended') audio.addEventListener('ended', clear, { once: true });
     active = { id, audio, controller };
     if (blockCount > 0) {
       blockCount--;
@@ -181,8 +186,8 @@
 
   function renderWindow(force = false) {
     const minimum = Math.max(0, count - loaded);
-    const first = virtual ? Math.max(minimum, minimum + Math.floor(logical() / articleHeight) - 2) : minimum;
-    const end = virtual ? Math.min(count, first + 11) : count;
+    const first = virtual ? Math.max(minimum, minimum + Math.floor(logical() / articleHeight) - Math.min(2, windowSize - 1)) : minimum;
+    const end = virtual ? Math.min(count, first + windowSize) : count;
     const key = conversation + ':' + first + ':' + end;
     if (key === lastWindow && !force) return;
     lastWindow = key;

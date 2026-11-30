@@ -1,5 +1,5 @@
 import { summarize, type Message, type Turn } from './index.ts';
-import { ConversationNavigation, scrollPosition, scrollToLogical, wait, type ScrollPosition } from './navigation.ts';
+import { ConversationNavigation, POSITION_MARGIN, scrollPosition, scrollToLogical, wait, type ScrollPosition } from './navigation.ts';
 
 const TURN = '[data-turn-key], [data-testid^="conversation-turn-"], [data-turn-id]';
 const USER = '[data-user-message-bubble], [data-message-author-role="user"]';
@@ -21,6 +21,7 @@ const MORE = 'button[data-testid="more-turn-action-button"],button[data-testid="
 const GENERATING = '[data-testid="stop-button"], [data-testid="stop-generating-button"]';
 const HIDDEN = '[hidden], [inert], [aria-hidden="true"], [data-state="inactive"]';
 const EDITOR = '#prompt-textarea, textarea[data-testid="prompt-textarea"], [contenteditable][data-testid="prompt-textarea"]';
+const PAGE_HEADER = '#page-header, [data-testid="chat-header"], [data-testid="conversation-header"], main header, [role="banner"]';
 const OBSERVED_ATTRIBUTES = [
   'data-message-id', 'data-turn-id', 'data-turn-key', 'data-turn-index', SEARCH_IDS,
   'data-talvt-turn-state', 'data-is-streaming', 'aria-label', 'aria-hidden', 'hidden',
@@ -87,8 +88,10 @@ export class ChatGPTAdapter {
   private observer?: MutationObserver;
   private schedule?: () => void;
   private bodyDirty = new WeakSet<HTMLElement>();
+  private readingObstruction: () => number;
   readonly navigation = new ConversationNavigation({
     viewport: () => this.scroller(),
+    readingInset: position => this.readingInset(position),
     body: id => this.body(id),
     prompts: () => [...this.mounted.values()]
       .filter(entry => !this.answerIds.has(entry.id) && entry.body.isConnected)
@@ -105,6 +108,10 @@ export class ChatGPTAdapter {
       return keys.length ? `${keys.length}:${keys[0]}:${keys.at(-1)}` : '';
     },
   });
+
+  constructor(readingObstruction: () => number = () => 0) {
+    this.readingObstruction = readingObstruction;
+  }
 
   get id(): string | undefined { return this.current; }
 
@@ -303,7 +310,10 @@ export class ChatGPTAdapter {
   }
 
   browsing(): string | undefined {
-    const anchor = (window.visualViewport?.height ?? window.innerHeight) * 0.38;
+    const viewport = window.visualViewport;
+    const bottom = (viewport?.offsetTop ?? 0) + (viewport?.height ?? innerHeight);
+    const top = Math.min(bottom, Math.max(viewport?.offsetTop ?? 0, this.readingObstruction()));
+    const anchor = top + (bottom - top) * 0.38;
     let closest: string | undefined;
     let distance = Infinity;
     for (const entry of this.mounted.values()) {
@@ -320,13 +330,21 @@ export class ChatGPTAdapter {
     const body = this.body(id);
     if (!body) return false;
     const element = target?.isConnected && body.contains(target) ? target : body;
-    if (center) element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
-    else {
-      element.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'instant' });
-      const scroll = this.scroller();
-      if (scroll) scrollToLogical(scroll, scroll.logical - 18);
+    const scroll = this.scroller();
+    if (scroll) {
+      const box = element.getBoundingClientRect();
+      const inset = this.readingInset(scroll);
+      const centering = center ? Math.max(0, (scroll.height - inset - box.height) / 2) : 0;
+      scrollToLogical(scroll, scroll.logical + box.top - scroll.top - inset - centering);
+    } else {
+      element.scrollIntoView({ block: center ? 'center' : 'start', inline: 'nearest', behavior: 'instant' });
     }
     return true;
+  }
+
+  private readingInset(position: ScrollPosition): number {
+    const maxInset = Math.max(POSITION_MARGIN, position.height - 52);
+    return Math.min(maxInset, Math.max(POSITION_MARGIN, this.readingObstruction() - position.top + 8));
   }
 
   private scroller(): ScrollPosition | undefined {
@@ -347,6 +365,15 @@ export class ChatGPTAdapter {
   composer(): HTMLElement | undefined {
     const editor = this.editor();
     return editor?.closest<HTMLElement>('[data-testid="composer-background"], form') ?? editor;
+  }
+
+  header(): HTMLElement | undefined {
+    const top = window.visualViewport?.offsetTop ?? 0;
+    return [...document.querySelectorAll<HTMLElement>(PAGE_HEADER)].find(header => {
+      if (header.closest(TURN) || !isVisible(header)) return false;
+      const box = header.getBoundingClientRect();
+      return box.top <= top + 32 && box.bottom > top && box.bottom < top + 140;
+    });
   }
 
   fillDraft(text: string): boolean {

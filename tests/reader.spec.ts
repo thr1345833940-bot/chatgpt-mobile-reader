@@ -19,6 +19,7 @@ declare global {
     fixture: Fixture;
     fixtureBlockPlay?: boolean;
     fixtureCopied?: string;
+    fixtureReleaseCopy?: () => void;
     fixtureSpeech?: { step(): void; aborted: boolean; count: number };
   }
 }
@@ -260,10 +261,13 @@ test('supports narrow and landscape layouts, dark mode, composer focus and brows
     const bar = shadow.querySelector('.bar')!.getBoundingClientRect();
     const editor = document.querySelector('#prompt-textarea')!.getBoundingClientRect();
     const compact = shadow.querySelector('.main-play')!.getBoundingClientRect();
-    return { width: bar.width, bottom: bar.bottom, top: editor.top, tap: compact.width };
+    const header = document.querySelector('main header')!.getBoundingClientRect();
+    return { width: bar.width, bottom: bar.bottom, top: bar.top, editorTop: editor.top, headerBottom: header.bottom, tap: compact.width };
   });
   expect(geometry.width).toBeLessThanOrEqual(320);
-  expect(geometry.bottom).toBeLessThan(geometry.top);
+  expect(geometry.top).toBeGreaterThan(geometry.headerBottom);
+  expect(geometry.top - geometry.headerBottom).toBeLessThan(16);
+  expect(geometry.bottom).toBeLessThan(geometry.editorTop);
   expect(geometry.tap).toBeGreaterThanOrEqual(44);
   await page.locator('.toc-button').click();
   await expect(page.locator('.sheet')).toBeVisible();
@@ -275,6 +279,12 @@ test('supports narrow and landscape layouts, dark mode, composer focus and brows
   await page.locator('#prompt-textarea').blur();
   await expect(page.locator('.bar')).toBeVisible();
   await page.setViewportSize({ width: 740, height: 360 });
+  await page.locator('#prompt-textarea').evaluate(node => { node.style.height = '185px'; });
+  await expect.poll(async () => (await page.locator('.bar').boundingBox())!.y
+    + (await page.locator('.bar').boundingBox())!.height - (await page.locator('#prompt-textarea').boundingBox())!.y).toBeLessThan(-4);
+  await page.locator('#prompt-textarea').click();
+  await expect(page.locator('#prompt-textarea')).toBeFocused();
+  await page.locator('#prompt-textarea').blur();
   await page.locator('.inbox-button').click();
   await expect(page.locator('.sheet')).toBeVisible();
   const bounds = await page.locator('.sheet').boundingBox();
@@ -579,8 +589,9 @@ async function promptAtTop(page: Page, number: number): Promise<void> {
     const selector = '[data-chatgpt-search-message-ids="alpha-q' + expected + '"]';
     const prompt = document.querySelector(selector);
     if (!prompt) return -1;
-    return prompt.getBoundingClientRect().top - window.fixture.scroller.getBoundingClientRect().top;
-  }, number), { timeout: 12_000 }).toBeCloseTo(18, -1);
+    const bar = document.querySelector('chatgpt-mobile-reader')!.shadowRoot!.querySelector('.bar')!;
+    return prompt.getBoundingClientRect().top - bar.getBoundingClientRect().bottom;
+  }, number), { timeout: 12_000 }).toBeCloseTo(8, -1);
 }
 
 async function navigationBar(page: Page): Promise<void> {
@@ -592,12 +603,13 @@ test('question jump buttons follow the viewport without reopening audio or the d
   await open(page, 'turns=9&seconds=75');
   await chapter(page, 3);
   await active(page, 'alpha-a3');
+  await navigationBar(page);
   await page.evaluate(() => {
     const prompt = document.querySelector('[data-chatgpt-search-message-ids="alpha-q4"]')!;
+    const bar = document.querySelector('chatgpt-mobile-reader')!.shadowRoot!.querySelector('.bar')!;
     prompt.scrollIntoView({ block: 'start', behavior: 'instant' });
-    window.fixture.scroller.scrollTop -= 18;
+    window.fixture.scroller.scrollTop += prompt.getBoundingClientRect().top - bar.getBoundingClientRect().bottom - 8;
   });
-  await navigationBar(page);
   await page.getByRole('button', { name: '下一问', exact: true }).click();
   await promptAtTop(page, 5);
   await page.getByRole('button', { name: '上一问', exact: true }).click();
@@ -701,4 +713,129 @@ test('cancelling edge navigation prevents the script from pinning after a pendin
     return scroller.scrollHeight - scroller.clientHeight + scroller.scrollTop;
   }), { timeout: 5_000 }).toBeGreaterThan(1_000);
   expect(await page.evaluate(() => window.fixture.stats.history)).toEqual([null, 55]);
+});
+
+for (const event of ['pause', 'ended']) {
+  test(`continuous mode survives ChatGPT clearing the finished audio in its earlier ${event} listener`, async ({ page }) => {
+    await open(page, 'turns=4&seconds=10&clear-at-end=' + event);
+    await expand(page);
+    await page.locator('.mode').click();
+    await chapter(page, 1);
+    await active(page, 'alpha-a1');
+    await page.evaluate(() => window.fixture.finish());
+    await active(page, 'alpha-a2');
+    expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1', 'alpha-a2']);
+  });
+}
+
+test('continuous mode finds the very next reply when the sparse index has a gap', async ({ page }) => {
+  await open(page, 'turns=30&virtual=1&window-size=1&seconds=20');
+  await expand(page);
+  await page.locator('.mode').click();
+  await page.evaluate(() => window.fixture.scroll(0));
+  await expect(page.locator('[data-chatgpt-search-message-ids="alpha-q1"]')).toHaveCount(1);
+  await page.locator('.toc-button').click();
+  await page.locator('.row').filter({ hasText: 'alpha 提问 1 如何' }).locator('.row-play').click();
+  await active(page, 'alpha-a1');
+  await expect(page.locator('[data-chatgpt-search-message-ids="alpha-q2"]')).toHaveCount(0);
+  await page.evaluate(() => window.fixture.finish());
+  await active(page, 'alpha-a2');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1', 'alpha-a2']);
+});
+
+test('an ended stream can finish verification while the retained copy catches up', async ({ page }) => {
+  await open(page, 'turns=3&mse=1', 'alpha', `
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const response = await originalFetch(input, init);
+      const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+      if (url.searchParams.get('message_id') !== 'alpha-a1') return response;
+      const clone = response.clone.bind(response);
+      response.clone = () => {
+        const copy = clone();
+        return new Response(new ReadableStream({
+          async start(controller) {
+            const bytes = new Uint8Array(await copy.arrayBuffer());
+            window.fixtureReleaseCopy = () => { controller.enqueue(bytes); controller.close(); };
+          }
+        }), { headers: copy.headers });
+      };
+      return response;
+    };
+  `);
+  await expand(page);
+  await page.locator('.mode').click();
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await expect.poll(() => page.evaluate(() => Boolean(window.fixtureReleaseCopy))).toBe(true);
+  await page.evaluate(() => window.fixture.finish());
+  await expect(page.locator('.title small')).toContainText('确认朗读结束');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1']);
+  await page.evaluate(() => window.fixtureReleaseCopy?.());
+  await active(page, 'alpha-a2');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1', 'alpha-a2']);
+});
+
+test('enabling continuous mode on a completed reply starts the next one', async ({ page }) => {
+  await open(page, 'turns=3&seconds=10');
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await page.evaluate(() => window.fixture.finish());
+  await expect(page.locator('.title small')).toContainText('朗读结束');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1']);
+  await expand(page);
+  await page.locator('.mode').click();
+  await active(page, 'alpha-a2');
+  await expect(page.locator('.title small')).toContainText('连续朗读');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1', 'alpha-a2']);
+});
+
+test('continuous mode leaves the generation wait if the next reply was cancelled', async ({ page }) => {
+  await open(page, 'turns=2&generating=1&seconds=10');
+  await expand(page);
+  await page.locator('.mode').click();
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await page.evaluate(() => window.fixture.finish());
+  await expect(page.locator('.title small')).toContainText('正在等待回答');
+  await page.evaluate(() => {
+    document.querySelector('[data-chatgpt-search-message-ids="alpha-a2"]')?.setAttribute('data-talvt-turn-state', 'cancelled');
+    document.querySelector('[data-testid="stop-button"]')?.remove();
+  });
+  await expect(page.locator('.title small')).toContainText('缺少相邻回答');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1']);
+});
+
+test('the player floats on either edge and remembers its position while playback continues', async ({ page }) => {
+  await open(page, 'turns=4&seconds=20');
+  await chapter(page, 1);
+  await active(page, 'alpha-a1');
+  await page.locator('.minimize').tap();
+  await expect(page.locator('.bar')).toBeHidden();
+  const ball = page.locator('.ball');
+  await expect(ball).toHaveAttribute('data-state', 'active');
+  await expect(ball).toHaveAttribute('data-side', 'right');
+  const initial = (await ball.boundingBox())!;
+  await page.mouse.move(initial.x + initial.width / 2, initial.y + initial.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(25, initial.y + 140, { steps: 8 });
+  await page.mouse.up();
+  await expect(ball).toHaveAttribute('data-side', 'left');
+  const moved = (await ball.boundingBox())!;
+  expect(moved.x).toBeLessThan(16);
+  expect(moved.y - initial.y).toBeGreaterThan(65);
+  await expect(page.locator('.bar')).toBeHidden();
+  expect(await page.evaluate(() => window.fixture.active?.audio.paused)).toBe(false);
+  await ball.tap();
+  await expect(ball).toBeHidden();
+  await active(page, 'alpha-a1');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1']);
+  await page.locator('.minimize').tap();
+  await page.reload();
+  await expect(ball).toHaveAttribute('data-side', 'left');
+  await expect(ball).toBeVisible();
+  expect((await ball.boundingBox())!.y).toBeCloseTo(moved.y, 0);
+  await expect(page.locator('.bar')).toBeHidden();
+  await ball.tap();
+  await expect(page.locator('.bar')).toBeVisible();
 });

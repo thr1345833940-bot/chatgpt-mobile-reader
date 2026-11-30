@@ -131,4 +131,9 @@ export const simplified = {
   noPreviousQuestion: "当前可加载的范围里没有更早的提问。",
   noNextQuestion: "当前可加载的范围里没有更晚的提问。",
   navigationIncomplete: "定位尚未完成，可以再试一次。",
+  noticeNextScan: "正在等待网页加载下一条回答…",
+  checkingEnd: "正在确认朗读结束…",
+  collapsePlayer: "收起为悬浮球",
+  openPlayer: "打开阅读器",
+  continuousReady: "连续朗读已开启 · 点播放开始",
 } as const;

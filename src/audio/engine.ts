@@ -14,7 +14,10 @@ export interface Playback {
   seekEnd: number;
   rate: number;
   download: boolean;
+  checkingEnd?: boolean;
 }
+
+interface ObservedEnd { position: number; duration: number }
 
 interface Session {
   ticket: Ticket;
@@ -36,6 +39,7 @@ interface Session {
   desiredSeek?: number;
   building: boolean;
   awaitingCopy: boolean;
+  checkingEnd?: ObservedEnd & { deadline: number };
   tick?: number;
 }
 
@@ -76,7 +80,7 @@ export class AudioEngine {
     return {
       ticket: session?.ticket, phase: this.phase, fault: this.fault, position: session?.position ?? 0,
       duration, seekEnd: Number.isFinite(seekEnd) ? seekEnd : 0, rate: this.rate,
-      download: Boolean(session && this.blob(session)),
+      download: Boolean(session && this.blob(session)), checkingEnd: Boolean(session?.checkingEnd),
     };
   }
 
@@ -103,6 +107,7 @@ export class AudioEngine {
       this.restoreMute(session);
       if (session.position > 0) session.target = { seconds: session.position };
     }
+    session.checkingEnd = undefined;
     session.native = media;
     session.audio = media.audio;
     session.progressedAt = performance.now();
@@ -135,6 +140,7 @@ export class AudioEngine {
     this.measure(session);
     session.wanted = false;
     session.playAttempt++;
+    session.checkingEnd = undefined;
     if (session.native) session.native.capture.hold = true;
     session.audio?.pause();
     this.update('paused');
@@ -175,6 +181,7 @@ export class AudioEngine {
     session.audio = audio;
     session.ownsAudio = true;
     session.awaitingCopy = false;
+    session.checkingEnd = undefined;
     session.building = true;
     session.wanted = true;
     this.monitor(session);
@@ -293,31 +300,63 @@ export class AudioEngine {
         if (active() && session.wanted && !audio.ended && !session.building) this.update('buffering');
       }, options);
     }
+    const beforeSiteCleanup = { ...options, capture: true };
+    const observeEnd = () => {
+      if (!active() || !session.wanted || session.checkingEnd || !audio.ended) return;
+      const end = this.readEnd(session, audio);
+      if (!end) { this.fail('truncated'); return; }
+      session.checkingEnd = { ...end, deadline: performance.now() + 2800 };
+      this.confirmEnd(session);
+    };
     audio.addEventListener('pause', () => {
-      if (!active() || !session.wanted || audio.ended) return;
-      // A native pause event can be delivered just before ended or after a new play().
+      if (!active() || !session.wanted) return;
+      if (audio.ended) {
+        // The page can clear the audio in its own pause handler before ended is delivered.
+        observeEnd();
+        return;
+      }
       window.setTimeout(() => {
-        if (active() && session.wanted && audio.paused && !audio.ended && !session.building) this.fail('interrupted');
+        if (active() && session.wanted && !session.checkingEnd
+            && audio.paused && !audio.ended && !session.building) this.fail('interrupted');
       }, 350);
-    }, options);
-    audio.addEventListener('ended', () => {
-      if (!active() || !session.wanted || !audio.ended) return;
-      this.measure(session);
-      const source = session.native;
-      const final = this.finalDuration(session);
-      const complete = session.ownsAudio || source?.direct || this.verified(source);
-      if (!audio.error && !session.target && !source?.object?.endError
-          && endedNormally(audio.currentTime, final, session.expected, Boolean(complete))) {
-        session.wanted = false;
-        this.update('ended');
-      } else this.fail('truncated');
-    }, options);
+    }, beforeSiteCleanup);
+    audio.addEventListener('ended', observeEnd, beforeSiteCleanup);
     audio.addEventListener('error', () => {
       if (active() && session.wanted) {
         const network = audio.error?.code === MediaError.MEDIA_ERR_NETWORK || session.native?.object?.endError === 'network';
         this.fail(network ? 'network' : 'decoder');
       }
     }, options);
+  }
+
+  private readEnd(session: Session, audio: HTMLAudioElement): ObservedEnd | undefined {
+    if (audio.error || session.target || session.native?.object?.endError || !this.sourcePresent(session)) return;
+    this.measure(session);
+    const duration = durationOf(audio) || session.knownDuration;
+    const position = audio.currentTime;
+    return endedNormally(position, duration, session.expected, true) ? { position, duration } : undefined;
+  }
+
+  private confirmEnd(session: Session): void {
+    const end = session.checkingEnd;
+    if (!end || !session.wanted) return;
+    const native = session.native;
+    if (native?.object?.endError || native?.capture.completion === 'truncated') {
+      this.fail('truncated');
+      return;
+    }
+    if (session.ownsAudio || native?.direct || this.verified(native)) {
+      session.checkingEnd = undefined;
+      session.position = end.position;
+      session.knownDuration = end.duration;
+      session.wanted = false;
+      this.update('ended');
+      return;
+    }
+    const mayStillSettle = native?.capture.completion === 'pending'
+      || (native?.object?.streaming && native.capture.completion === 'complete' && !native.object.ended);
+    if (mayStillSettle && performance.now() < end.deadline) this.update('buffering');
+    else this.fail('truncated');
   }
 
   private play(session: Session, audio: HTMLAudioElement): void {
@@ -415,6 +454,7 @@ export class AudioEngine {
       this.update();
       return;
     }
+    if (session.checkingEnd) { this.confirmEnd(session); return; }
     if (session.awaitingCopy) {
       if (this.rebuild()) return;
       if (session.native?.capture.completion !== 'pending') { this.fail('source'); return; }
@@ -437,6 +477,7 @@ export class AudioEngine {
     const session = this.session;
     if (!session?.wanted) return;
     session.wanted = false;
+    session.checkingEnd = undefined;
     this.measure(session);
     if (session.native) session.native.capture.hold = true;
     session.audio?.pause();

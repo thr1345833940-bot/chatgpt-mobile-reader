@@ -133,4 +133,9 @@ export const japanese = {
   noPreviousQuestion: "読み込める履歴に前の質問が見つかりませんでした。",
   noNextQuestion: "読み込める履歴に次の質問が見つかりませんでした。",
   navigationIncomplete: "移動が完了しませんでした。もう一度試せます。",
+  noticeNextScan: "次の回答を読み込み中…",
+  checkingEnd: "読み上げの完了を確認中…",
+  collapsePlayer: "フローティングボタンに縮小",
+  openPlayer: "リーダーを開く",
+  continuousReady: "連続再生オン · 再生をタップ",
 } satisfies Catalog;

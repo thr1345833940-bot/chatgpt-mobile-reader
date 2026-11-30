@@ -26,6 +26,7 @@ const NOTICE = {
   locating: 'noticeLocating',
   missing: 'noticeMissing',
   'next-locate': 'noticeNextLocate',
+  'next-scan': 'noticeNextScan',
   'next-gap': 'noticeNextGap',
   generating: 'noticeGenerating',
   complete: 'noticeComplete',
@@ -33,7 +34,7 @@ const NOTICE = {
 } as const satisfies Record<string, MessageKey>;
 
 class MobileReader {
-  private adapter = new ChatGPTAdapter();
+  private adapter = new ChatGPTAdapter((): number => this.ui?.readingObstruction() ?? 0);
   private index = new ConversationIndex();
   private storage = new StorageAdapter();
   private inbox = new ReadingInbox(this.storage);
@@ -59,7 +60,7 @@ class MobileReader {
       this.observeSleep(this.engine.snapshot);
       return this.sleep.allowsAutomatic;
     },
-    follows: () => this.follow.enabled && !this.ui?.hasPanel,
+    follows: () => this.follow.enabled && this.canFollowOnPage,
     changed: value => this.changed(value),
     debug: event => { if (this.settings.debug) console.debug('[ChatGPT Mobile Reader] ' + event); },
   });
@@ -92,7 +93,10 @@ class MobileReader {
       move: delta => this.moveTrack(delta),
       seek: seconds => this.queue.seek(seconds),
       rate: rate => { this.updateSettings({ rate }); this.queue.rate(rate); },
-      continuous: () => this.updateSettings({ continuous: !this.settings.continuous }),
+      continuous: () => {
+        this.updateSettings({ continuous: !this.settings.continuous });
+        this.queue.onModeChange();
+      },
       follow: follow => {
         this.updateSettings({ follow });
         if (follow !== 'off' && this.queue.trackId) void this.returnTo();
@@ -101,6 +105,8 @@ class MobileReader {
       debug: debug => this.updateSettings({ debug }),
       language: language => this.updateSettings({ language }),
       fontScale: fontScale => this.updateSettings({ fontScale }),
+      playerMode: playerMode => this.updateSettings({ playerMode }),
+      moveBall: ball => this.updateSettings({ ball }),
       startSleep: (minutes, mode) => this.startSleep(minutes, mode),
       cancelSleep: () => this.cancelSleep(),
       returnTo: () => void this.returnTo(),
@@ -191,7 +197,7 @@ class MobileReader {
     window.addEventListener('storage', event => {
       if (this.adapter.id && this.storage.matchesStorageChange(this.adapter.id, event.key)) this.reloadItems();
     });
-    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => this.ui?.layout(this.adapter.composer()));
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => this.ui?.layout());
   }
 
   private nativeHistory(id: string, update: HistoryUpdate): void {
@@ -231,7 +237,7 @@ class MobileReader {
       const page = this.adapter.snapshot();
       this.index.update(page.turns, page.busy, page.newest);
       this.queue.refresh();
-      this.ui?.layout(this.adapter.composer());
+      this.ui?.layout({ composer: this.adapter.composer(), header: this.adapter.header() });
       this.render();
     } finally { this.syncing = false; }
   }
@@ -239,11 +245,13 @@ class MobileReader {
   private changed(value: Playback): void {
     if (this.observeSleep(value)) value = this.engine.snapshot;
     this.snapshot = value;
-    if (!this.ui?.hasPanel) this.follow.update(value);
+    if (this.canFollowOnPage) this.follow.update(value);
     this.savePosition(value);
     this.updateMediaControls(value);
     this.render();
   }
+
+  private get canFollowOnPage(): boolean { return !this.ui?.hasPanel && !this.ui?.isComposing; }
 
   private savePosition(value: Playback, force = false): void {
     const ticket = value.ticket;
@@ -300,7 +308,7 @@ class MobileReader {
     if (value.phase === 'blocked') return this.t('blocked');
     if (value.fault) return this.t(FAULT[value.fault]);
     if (value.phase === 'loading') return this.t('loading');
-    if (value.phase === 'buffering') return this.t('buffering');
+    if (value.phase === 'buffering') return this.t(value.checkingEnd ? 'checkingEnd' : 'buffering');
     if (value.phase === 'ended') return this.t('ended');
     return '';
   }
@@ -321,7 +329,8 @@ class MobileReader {
       this.ui?.render({
         id, title, state: value, settings: this.settings, locale: this.locale, sleep: this.sleep.view(),
         status: this.currentStatus() || (bookmark ? this.t('resumePrevious', { time: timeLabel(bookmark.seconds) }) : ''),
-        canRetry, canReturn: Boolean(track), canStart: Boolean(track || bookmark || this.index.rows.some(entry => entry.answer?.state === 'ready')),
+        canRetry, locating: this.queue.locating, canReturn: Boolean(track),
+        canStart: Boolean(track || bookmark || this.index.rows.some(entry => entry.answer?.state === 'ready')),
         suspended: this.follow.suspended && this.settings.follow !== 'off',
         rows: this.index.rows, playing: track, browsing: this.reading, complete: this.index.complete,
         scanning: this.scanning, navigating: this.navigating, items: this.items, storageAvailable: this.storage.available,
@@ -333,7 +342,7 @@ class MobileReader {
     const id = this.adapter.id;
     if (!id) return;
     this.stopMovement();
-    if (!isActivePlayback(this.engine.snapshot.phase) && this.queue.notice !== 'locating') this.beforeManualPlayback();
+    if (!isActivePlayback(this.engine.snapshot.phase) && !this.queue.locating) this.beforeManualPlayback();
     if (this.queue.toggle()) return;
     const saved = this.storage.checkpoint(id);
     if (saved) { this.openTrack(saved.answerId, { seconds: saved.seconds }, saved.duration); return; }

@@ -3,11 +3,12 @@ export type Direction = -1 | 1;
 export type NavigationResult = 'found' | 'edge' | 'incomplete';
 type Sample = () => void;
 
-const POSITION_MARGIN = 18;
+export const POSITION_MARGIN = 18;
 const STEP_DELAY = 90;
 const OLDER_SETTLE = 3_600;
 const NEWER_SETTLE = 320;
 const NAVIGATION_BUDGET = 55_000;
+const CONTINUATION_BUDGET = 9_000;
 
 export interface ScrollPosition {
   element: HTMLElement;
@@ -25,6 +26,7 @@ interface Prompt {
 
 interface Source {
   viewport(): ScrollPosition | undefined;
+  readingInset(position: ScrollPosition): number;
   prompts(): Prompt[];
   windowKey(): string;
   coversViewport(position: ScrollPosition): boolean;
@@ -116,7 +118,8 @@ export class ConversationNavigation {
     const focus = this.focus;
     const focused = focus?.element === element && Math.abs(focus.logical - frame.position.logical) < 3
       ? this.source.body(focus.id) : undefined;
-    const origin = focused?.getBoundingClientRect().top ?? frame.position.top + POSITION_MARGIN;
+    const originInset = atEdge(frame.position, -1) ? POSITION_MARGIN : this.source.readingInset(frame.position);
+    const origin = focused?.getBoundingClientRect().top ?? frame.position.top + originInset;
     // The reading position, and prompts already on the opposite side of it, are never selected.
     const exclude = new Set(this.source.prompts().filter(prompt =>
       (prompt.body.getBoundingClientRect().top - origin) * direction <= 6).map(prompt => prompt.id));
@@ -128,7 +131,7 @@ export class ConversationNavigation {
       const candidate = this.promptInView(position, direction, exclude);
       if (candidate) {
         const offset = candidate.body.getBoundingClientRect().top - position.top;
-        scrollToLogical(position, position.logical + offset - POSITION_MARGIN);
+        scrollToLogical(position, position.logical + offset - this.source.readingInset(position));
         const final = this.source.viewport();
         if (final) this.focus = { id: candidate.id, element, logical: final.logical };
         return 'found';
@@ -221,6 +224,34 @@ export class ConversationNavigation {
       frame = next;
     }
     return !signal.aborted && Boolean(this.source.body(id));
+  }
+
+  /** Probe the next mounted window from the reply that just finished. */
+  async seekFollowing(id: string, signal: AbortSignal, sample: Sample, ready: () => boolean,
+    relative: () => { direction: number; ratio?: number }): Promise<void> {
+    if (signal.aborted || ready()) return;
+    const deadline = performance.now() + CONTINUATION_BUDGET;
+    if (!(await this.locate(id, signal, relative, sample, 4_000))) return;
+    const source = this.source.body(id);
+    let frame = this.frame();
+    if (!source || !frame || signal.aborted) return;
+    const element = frame.position.element;
+    const nearTail = source.getBoundingClientRect().bottom - frame.position.top - frame.position.height * 0.55;
+    if (nearTail > 3) {
+      scrollToLogical(frame.position, frame.position.logical + nearTail);
+      frame = await this.materialize(element, signal, sample);
+    }
+    let changedAt = performance.now();
+    while (frame && !signal.aborted && performance.now() < deadline && !ready()) {
+      const position = frame.position;
+      const step = Math.max(1, Math.min(180, position.height * 0.45));
+      scrollToLogical(position, position.logical + step);
+      const next = await this.materialize(element, signal, sample);
+      if (!next) return;
+      if (windowChanged(frame, next) || Math.abs(next.position.logical - position.logical) > 2) changedAt = performance.now();
+      else if (performance.now() - changedAt >= 900) return;
+      frame = next;
+    }
   }
 
   /** Materialize earlier pages, then sample overlapping viewports and put the reader back. */

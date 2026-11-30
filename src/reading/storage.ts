@@ -7,6 +7,11 @@ const RATES = [0.5, 0.75, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3] as con
 const FONT_SCALES = [50, 60, 70, 80, 90, 100, 110, 120, 130] as const;
 export { RATES, FONT_SCALES };
 
+export interface BallPosition {
+  side: 'left' | 'right';
+  fraction: number;
+}
+
 export interface Settings {
   continuous: boolean;
   follow: 'off' | 'answer' | 'paragraph';
@@ -16,6 +21,8 @@ export interface Settings {
   fontScale: typeof FONT_SCALES[number];
   sleepMinutes: number;
   sleepMode: SleepMode;
+  playerMode: 'bar' | 'ball';
+  ball: BallPosition;
 }
 
 export interface Checkpoint {
@@ -40,6 +47,7 @@ export interface InboxItem {
 const defaults: Settings = {
   continuous: false, follow: 'answer', rate: 1, debug: false, language: 'auto',
   fontScale: 100, sleepMinutes: 30, sleepMode: 'immediate',
+  playerMode: 'bar', ball: { side: 'right', fraction: 0.4 },
 };
 
 function nonnegative(value: unknown): value is number {
@@ -94,6 +102,7 @@ export class StorageAdapter {
     const rate = value?.rate as typeof RATES[number];
     const fontScale = value?.fontScale as Settings['fontScale'];
     const sleepMinutes = value?.sleepMinutes;
+    const ball = record(value?.ball);
     return {
       continuous: value?.continuous === true,
       follow: value?.follow === 'off' || value?.follow === 'paragraph' ? value.follow : defaults.follow,
@@ -103,6 +112,11 @@ export class StorageAdapter {
       fontScale: FONT_SCALES.includes(fontScale) ? fontScale : defaults.fontScale,
       sleepMinutes: typeof sleepMinutes === 'number' && validSleepMinutes(sleepMinutes) ? sleepMinutes : defaults.sleepMinutes,
       sleepMode: value?.sleepMode === 'finish' ? 'finish' : defaults.sleepMode,
+      playerMode: value?.playerMode === 'ball' ? 'ball' : defaults.playerMode,
+      ball: {
+        side: ball?.side === 'left' ? 'left' : defaults.ball.side,
+        fraction: nonnegative(ball?.fraction) && ball.fraction <= 1 ? ball.fraction : defaults.ball.fraction,
+      },
     };
   }
 

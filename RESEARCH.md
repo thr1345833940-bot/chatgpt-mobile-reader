@@ -36,3 +36,7 @@
 ## 2026-11-30 长对话补充
 
 AI Chat TOC 的实际站点记录指出，比较旧的内容会在滚动区停留于最早边界时逐页加载。页插入后，浏览器滚动锚定可能改变当前位置。搜索节点的回退编号会随挂载窗口移动。新版因此使用稳定身份连接相邻窗口，观察网页自己发出的 `/backend-api/conversations/<id>/messages` 分页，并以滚动与消息窗口变化作为等待信号。 [AI Chat TOC 站点调研](https://github.com/harshmann10/AI-Chat-TOC/blob/ef667a7a69cc880298b3756b55df5182f570c38c/FINDINGS.md)
+
+## 2026-11-30 连续朗读补充
+
+用 v0.4.0 在桌面 Firefox 复现两种停留在首条的场景。夹具让网页先清理已听完的音源，或只挂载结束的回答和远端窗口，导致索引缺少紧邻项。媒体事件捕获可在普通事件处理器之前读取终点和 `ended` 状态。后续靠原生滚动挂载下一条，并沿用现有分支校验和自动播放拒绝处理。两种场景来自本地夹具，手机实测中断的原因仍待核对。 [媒体结束事件](https://developer.mozilla.org/en-US/docs/Web/API/HTMLMediaElement/ended_event) · [自动播放指南](https://developer.mozilla.org/en-US/docs/Web/Media/Guides/Autoplay)

@@ -331,7 +331,10 @@ export class NativeAudioCapture {
     if (!tagged && blob && candidates.length > 1) {
       void blob.slice(0, PREFIX_LENGTH).arrayBuffer().then(bytes => { source.prefix = new Uint8Array(bytes); }).catch(() => {});
     }
-    if (isMediaSource) this.mediaSources.set(object, source);
+    if (isMediaSource) {
+      this.mediaSources.set(object, source);
+      object.addEventListener('sourceended', () => { source.ended = true; });
+    }
     this.objects.set(url, source);
     while (this.objects.size > 12) this.objects.delete(this.objects.keys().next().value!);
   }

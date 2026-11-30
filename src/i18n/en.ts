@@ -133,4 +133,9 @@ export const english = {
   noPreviousQuestion: "No earlier question was found in the available history.",
   noNextQuestion: "No later question was found in the available history.",
   navigationIncomplete: "Navigation did not finish. You can try again.",
+  noticeNextScan: "Loading the next response…",
+  checkingEnd: "Checking playback completion…",
+  collapsePlayer: "Minimize to floating button",
+  openPlayer: "Open reader",
+  continuousReady: "Continuous is on · Press play",
 } satisfies Catalog;

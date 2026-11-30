@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Mobile Reader
 // @namespace    chatgpt-mobile-reader
-// @version      0.4.0
+// @version      0.5.0
 // @description  A mobile-first reader for ChatGPT with native audio, continuous playback, conversation navigation, and a reading inbox.
 // @description:zh-CN ChatGPT 原生朗读、连续播放、对话目录和阅读暂存
 // @description:zh-TW ChatGPT 原生朗讀、連續播放、對話目錄和閱讀暫存
@@ -694,7 +694,12 @@ SOFTWARE.
         }).catch(() => {
         });
       }
-      if (isMediaSource) this.mediaSources.set(object, source);
+      if (isMediaSource) {
+        this.mediaSources.set(object, source);
+        object.addEventListener("sourceended", () => {
+          source.ended = true;
+        });
+      }
       this.objects.set(url, source);
       while (this.objects.size > 12) this.objects.delete(this.objects.keys().next().value);
     }
@@ -963,7 +968,8 @@ SOFTWARE.
         duration,
         seekEnd: Number.isFinite(seekEnd) ? seekEnd : 0,
         rate: this.rate,
-        download: Boolean(session && this.blob(session))
+        download: Boolean(session && this.blob(session)),
+        checkingEnd: Boolean(session?.checkingEnd)
       };
     }
     begin(ticket, target, expected = 0) {
@@ -998,6 +1004,7 @@ SOFTWARE.
         this.restoreMute(session);
         if (session.position > 0) session.target = { seconds: session.position };
       }
+      session.checkingEnd = void 0;
       session.native = media;
       session.audio = media.audio;
       session.progressedAt = performance.now();
@@ -1027,6 +1034,7 @@ SOFTWARE.
       this.measure(session);
       session.wanted = false;
       session.playAttempt++;
+      session.checkingEnd = void 0;
       if (session.native) session.native.capture.hold = true;
       session.audio?.pause();
       this.update("paused");
@@ -1068,6 +1076,7 @@ SOFTWARE.
       session.audio = audio;
       session.ownsAudio = true;
       session.awaitingCopy = false;
+      session.checkingEnd = void 0;
       session.building = true;
       session.wanted = true;
       this.monitor(session);
@@ -1181,29 +1190,61 @@ SOFTWARE.
           if (active() && session.wanted && !audio.ended && !session.building) this.update("buffering");
         }, options);
       }
+      const beforeSiteCleanup = { ...options, capture: true };
+      const observeEnd = () => {
+        if (!active() || !session.wanted || session.checkingEnd || !audio.ended) return;
+        const end = this.readEnd(session, audio);
+        if (!end) {
+          this.fail("truncated");
+          return;
+        }
+        session.checkingEnd = { ...end, deadline: performance.now() + 2800 };
+        this.confirmEnd(session);
+      };
       audio.addEventListener("pause", () => {
-        if (!active() || !session.wanted || audio.ended) return;
+        if (!active() || !session.wanted) return;
+        if (audio.ended) {
+          observeEnd();
+          return;
+        }
         window.setTimeout(() => {
-          if (active() && session.wanted && audio.paused && !audio.ended && !session.building) this.fail("interrupted");
+          if (active() && session.wanted && !session.checkingEnd && audio.paused && !audio.ended && !session.building) this.fail("interrupted");
         }, 350);
-      }, options);
-      audio.addEventListener("ended", () => {
-        if (!active() || !session.wanted || !audio.ended) return;
-        this.measure(session);
-        const source = session.native;
-        const final = this.finalDuration(session);
-        const complete = session.ownsAudio || source?.direct || this.verified(source);
-        if (!audio.error && !session.target && !source?.object?.endError && endedNormally(audio.currentTime, final, session.expected, Boolean(complete))) {
-          session.wanted = false;
-          this.update("ended");
-        } else this.fail("truncated");
-      }, options);
+      }, beforeSiteCleanup);
+      audio.addEventListener("ended", observeEnd, beforeSiteCleanup);
       audio.addEventListener("error", () => {
         if (active() && session.wanted) {
           const network = audio.error?.code === MediaError.MEDIA_ERR_NETWORK || session.native?.object?.endError === "network";
           this.fail(network ? "network" : "decoder");
         }
       }, options);
+    }
+    readEnd(session, audio) {
+      if (audio.error || session.target || session.native?.object?.endError || !this.sourcePresent(session)) return;
+      this.measure(session);
+      const duration = durationOf(audio) || session.knownDuration;
+      const position = audio.currentTime;
+      return endedNormally(position, duration, session.expected, true) ? { position, duration } : void 0;
+    }
+    confirmEnd(session) {
+      const end = session.checkingEnd;
+      if (!end || !session.wanted) return;
+      const native = session.native;
+      if (native?.object?.endError || native?.capture.completion === "truncated") {
+        this.fail("truncated");
+        return;
+      }
+      if (session.ownsAudio || native?.direct || this.verified(native)) {
+        session.checkingEnd = void 0;
+        session.position = end.position;
+        session.knownDuration = end.duration;
+        session.wanted = false;
+        this.update("ended");
+        return;
+      }
+      const mayStillSettle = native?.capture.completion === "pending" || native?.object?.streaming && native.capture.completion === "complete" && !native.object.ended;
+      if (mayStillSettle && performance.now() < end.deadline) this.update("buffering");
+      else this.fail("truncated");
     }
     play(session, audio) {
       const attempt = ++session.playAttempt;
@@ -1294,6 +1335,10 @@ SOFTWARE.
         this.update();
         return;
       }
+      if (session.checkingEnd) {
+        this.confirmEnd(session);
+        return;
+      }
       if (session.awaitingCopy) {
         if (this.rebuild()) return;
         if (session.native?.capture.completion !== "pending") {
@@ -1318,6 +1363,7 @@ SOFTWARE.
       const session = this.session;
       if (!session?.wanted) return;
       session.wanted = false;
+      session.checkingEnd = void 0;
       this.measure(session);
       if (session.native) session.native.capture.hold = true;
       session.audio?.pause();
@@ -1390,7 +1436,9 @@ SOFTWARE.
     operation;
     intent;
     waiting;
-    started = false;
+    forward;
+    searched;
+    scheduled;
     revision = 0;
     lastPhase;
     notice;
@@ -1420,7 +1468,8 @@ SOFTWARE.
       this.currentTicket = void 0;
       this.intent = void 0;
       this.notice = this.waiting = void 0;
-      this.started = false;
+      this.stopForward();
+      this.searched = this.scheduled = void 0;
       this.lastPhase = void 0;
       this.engine.clear();
       this.publish();
@@ -1446,7 +1495,6 @@ SOFTWARE.
       this.reset();
       if (!this.options.permitsNewPlayback()) return;
       this.intent = intent;
-      this.started = false;
       const controller = new AbortController();
       this.operation = controller;
       let row = this.index.get(intent.id);
@@ -1536,14 +1584,35 @@ SOFTWARE.
         this.publish();
         return;
       }
-      if (!this.intent || !this.waiting || this.engine.snapshot.phase !== "ended") return;
-      const next = this.index.step(this.intent.id, 1);
-      if (this.waiting === "generating" && next.kind === "track" && this.options.continuous()) {
-        this.waiting = void 0;
-        queueMicrotask(() => {
-          if (this.engine.snapshot.phase === "ended" && this.options.continuous()) this.advance(1, false);
-        });
+      const ticket = this.currentTicket;
+      if (!ticket || !this.waiting || this.forward || this.engine.snapshot.phase !== "ended") return;
+      const next = this.index.step(ticket.id, 1);
+      if (next.kind === "track" && (next.row.mounted || this.options.follows()) || next.kind === "end" || this.waiting === "generating" && next.kind !== "generating") this.scheduleAdvance(ticket);
+    }
+    onModeChange() {
+      const ticket = this.currentTicket;
+      if (!this.options.continuous()) {
+        if (this.forward?.manual) return;
+        this.stopForward();
+        if (this.waiting) {
+          this.waiting = this.notice = void 0;
+          this.publish();
+        }
+        return;
       }
+      if (ticket && this.engine.snapshot.phase === "ended") {
+        this.searched = void 0;
+        this.scheduleAdvance(ticket);
+      }
+    }
+    scheduleAdvance(ticket) {
+      if (!this.options.continuous() || this.scheduled === ticket) return;
+      this.scheduled = ticket;
+      queueMicrotask(() => {
+        if (this.scheduled !== ticket) return;
+        this.scheduled = void 0;
+        if (this.isCurrent(ticket) && this.engine.snapshot.phase === "ended" && this.options.continuous()) this.advance(1, false);
+      });
     }
     onMedia(value) {
       if (!value.ticket || !this.isCurrent(value.ticket)) return;
@@ -1552,13 +1621,7 @@ SOFTWARE.
       if (this.lastPhase === value.phase) return;
       this.lastPhase = value.phase;
       this.options.debug(value.fault ? `${value.phase}/${value.fault}` : value.phase);
-      if (value.phase === "playing") this.started = true;
-      if (value.phase === "ended" && this.started && this.options.continuous()) {
-        const ticket = value.ticket;
-        queueMicrotask(() => {
-          if (this.isCurrent(ticket) && this.engine.snapshot.phase === "ended" && this.options.continuous()) this.advance(1, false);
-        });
-      }
+      if (value.phase === "ended") this.scheduleAdvance(value.ticket);
       if (value.phase === "error") {
         const ticket = value.ticket;
         queueMicrotask(() => this.recover(ticket));
@@ -1588,6 +1651,11 @@ SOFTWARE.
       }
     }
     advance(direction, manual = true) {
+      if (manual && direction === -1 && this.forward) this.cancelLocate();
+      this.advanceFromCurrent(direction, manual, true);
+    }
+    advanceFromCurrent(direction, manual, allowSearch) {
+      if (this.forward) return;
       const id = this.intent?.id;
       if (!id) return;
       this.options.sync();
@@ -1603,12 +1671,44 @@ SOFTWARE.
         }
         return;
       }
+      const ticket = this.currentTicket;
+      if (direction === 1 && ticket && allowSearch && (manual || this.searched !== ticket) && (manual || this.options.follows()) && (step.kind === "gap" || step.kind === "end" && !this.index.complete)) {
+        void this.searchForward(ticket, manual);
+        return;
+      }
       if (direction < 0 && step.kind === "end") return;
       this.notice = step.kind === "generating" ? "generating" : step.kind === "end" ? "complete" : "next-gap";
       this.waiting = step.kind === "generating" ? "generating" : step.kind === "gap" ? "gap" : void 0;
       this.publish();
     }
+    async searchForward(ticket, manual) {
+      const controller = new AbortController();
+      this.forward = { controller, manual };
+      this.searched = ticket;
+      this.waiting = "gap";
+      this.notice = "next-scan";
+      this.publish();
+      try {
+        await this.adapter.navigation.seekFollowing(ticket.id, controller.signal, () => {
+          if (!manual && !this.options.follows()) this.cancelLocate();
+          else this.options.sync();
+        }, () => {
+          const step = this.index.step(ticket.id, 1);
+          return step.kind === "track" || step.kind === "generating";
+        }, () => this.relative(ticket.id));
+      } finally {
+        if (this.forward?.controller === controller) this.forward = void 0;
+      }
+      if (controller.signal.aborted || !this.isCurrent(ticket) || !manual && !this.options.continuous()) return;
+      this.advanceFromCurrent(1, manual, false);
+    }
+    stopForward() {
+      this.forward?.controller.abort();
+      this.forward = void 0;
+    }
     pause() {
+      this.stopForward();
+      this.scheduled = void 0;
       this.waiting = void 0;
       this.notice = void 0;
       if (this.engine.snapshot.phase === "idle" && this.operation) {
@@ -1623,7 +1723,7 @@ SOFTWARE.
     toggle() {
       const phase = this.engine.snapshot.phase;
       if (!this.intent) return false;
-      if (phase === "playing" || phase === "loading" || phase === "buffering" || this.notice === "locating") {
+      if (phase === "playing" || phase === "loading" || phase === "buffering" || this.locating) {
         this.pause();
       } else if (phase === "blocked" || phase === "paused") {
         this.engine.resume();
@@ -1633,6 +1733,9 @@ SOFTWARE.
         this.open(this.intent.id);
       } else this.retry();
       return true;
+    }
+    get locating() {
+      return this.notice === "locating" || Boolean(this.forward);
     }
     retry() {
       const intent = this.intent;
@@ -1655,6 +1758,12 @@ SOFTWARE.
       }, true);
     }
     cancelLocate() {
+      if (this.forward) {
+        this.stopForward();
+        this.notice = "next-gap";
+        this.publish();
+        return;
+      }
       if (this.notice !== "locating") return;
       this.operation?.abort();
       this.notice = "missing";
@@ -1680,6 +1789,7 @@ SOFTWARE.
   var OLDER_SETTLE = 3600;
   var NEWER_SETTLE = 320;
   var NAVIGATION_BUDGET = 55e3;
+  var CONTINUATION_BUDGET = 9e3;
   function scrollPosition(element2) {
     const reverse = getComputedStyle(element2).flexDirection === "column-reverse";
     const height = element2.clientHeight;
@@ -1752,7 +1862,8 @@ SOFTWARE.
       const element2 = frame.position.element;
       const focus = this.focus;
       const focused = focus?.element === element2 && Math.abs(focus.logical - frame.position.logical) < 3 ? this.source.body(focus.id) : void 0;
-      const origin = focused?.getBoundingClientRect().top ?? frame.position.top + POSITION_MARGIN;
+      const originInset = atEdge(frame.position, -1) ? POSITION_MARGIN : this.source.readingInset(frame.position);
+      const origin = focused?.getBoundingClientRect().top ?? frame.position.top + originInset;
       const exclude = new Set(this.source.prompts().filter((prompt) => (prompt.body.getBoundingClientRect().top - origin) * direction <= 6).map((prompt) => prompt.id));
       this.clearFocus();
       let lastChange = performance.now();
@@ -1762,7 +1873,7 @@ SOFTWARE.
         const candidate = this.promptInView(position, direction, exclude);
         if (candidate) {
           const offset = candidate.body.getBoundingClientRect().top - position.top;
-          scrollToLogical(position, position.logical + offset - POSITION_MARGIN);
+          scrollToLogical(position, position.logical + offset - this.source.readingInset(position));
           const final = this.source.viewport();
           if (final) this.focus = { id: candidate.id, element: element2, logical: final.logical };
           return "found";
@@ -1848,6 +1959,32 @@ SOFTWARE.
       }
       return !signal.aborted && Boolean(this.source.body(id));
     }
+    /** Probe the next mounted window from the reply that just finished. */
+    async seekFollowing(id, signal, sample, ready2, relative) {
+      if (signal.aborted || ready2()) return;
+      const deadline = performance.now() + CONTINUATION_BUDGET;
+      if (!await this.locate(id, signal, relative, sample, 4e3)) return;
+      const source = this.source.body(id);
+      let frame = this.frame();
+      if (!source || !frame || signal.aborted) return;
+      const element2 = frame.position.element;
+      const nearTail = source.getBoundingClientRect().bottom - frame.position.top - frame.position.height * 0.55;
+      if (nearTail > 3) {
+        scrollToLogical(frame.position, frame.position.logical + nearTail);
+        frame = await this.materialize(element2, signal, sample);
+      }
+      let changedAt = performance.now();
+      while (frame && !signal.aborted && performance.now() < deadline && !ready2()) {
+        const position = frame.position;
+        const step = Math.max(1, Math.min(180, position.height * 0.45));
+        scrollToLogical(position, position.logical + step);
+        const next = await this.materialize(element2, signal, sample);
+        if (!next) return;
+        if (windowChanged(frame, next) || Math.abs(next.position.logical - position.logical) > 2) changedAt = performance.now();
+        else if (performance.now() - changedAt >= 900) return;
+        frame = next;
+      }
+    }
     /** Materialize earlier pages, then sample overlapping viewports and put the reader back. */
     async scan(anchor, signal, sample, complete, relative) {
       const start = this.frame();
@@ -1912,6 +2049,7 @@ SOFTWARE.
   var GENERATING = '[data-testid="stop-button"], [data-testid="stop-generating-button"]';
   var HIDDEN = '[hidden], [inert], [aria-hidden="true"], [data-state="inactive"]';
   var EDITOR = '#prompt-textarea, textarea[data-testid="prompt-textarea"], [contenteditable][data-testid="prompt-textarea"]';
+  var PAGE_HEADER = '#page-header, [data-testid="chat-header"], [data-testid="conversation-header"], main header, [role="banner"]';
   var OBSERVED_ATTRIBUTES = [
     "data-message-id",
     "data-turn-id",
@@ -1967,8 +2105,10 @@ SOFTWARE.
     observer;
     schedule;
     bodyDirty = /* @__PURE__ */ new WeakSet();
+    readingObstruction;
     navigation = new ConversationNavigation({
       viewport: () => this.scroller(),
+      readingInset: (position) => this.readingInset(position),
       body: (id) => this.body(id),
       prompts: () => [...this.mounted.values()].filter((entry) => !this.answerIds.has(entry.id) && entry.body.isConnected).map(({ id, body }) => ({ id, body })),
       coversViewport: (position) => {
@@ -1983,6 +2123,9 @@ SOFTWARE.
         return keys.length ? `${keys.length}:${keys[0]}:${keys.at(-1)}` : "";
       }
     });
+    constructor(readingObstruction = () => 0) {
+      this.readingObstruction = readingObstruction;
+    }
     get id() {
       return this.current;
     }
@@ -2175,7 +2318,10 @@ SOFTWARE.
       if (resolved && this.isMounted(resolved)) return { id: resolved, stop };
     }
     browsing() {
-      const anchor = (window.visualViewport?.height ?? window.innerHeight) * 0.38;
+      const viewport = window.visualViewport;
+      const bottom = (viewport?.offsetTop ?? 0) + (viewport?.height ?? innerHeight);
+      const top = Math.min(bottom, Math.max(viewport?.offsetTop ?? 0, this.readingObstruction()));
+      const anchor = top + (bottom - top) * 0.38;
       let closest;
       let distance = Infinity;
       for (const entry of this.mounted.values()) {
@@ -2194,13 +2340,20 @@ SOFTWARE.
       const body = this.body(id);
       if (!body) return false;
       const element2 = target?.isConnected && body.contains(target) ? target : body;
-      if (center) element2.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
-      else {
-        element2.scrollIntoView({ block: "start", inline: "nearest", behavior: "instant" });
-        const scroll = this.scroller();
-        if (scroll) scrollToLogical(scroll, scroll.logical - 18);
+      const scroll = this.scroller();
+      if (scroll) {
+        const box = element2.getBoundingClientRect();
+        const inset = this.readingInset(scroll);
+        const centering = center ? Math.max(0, (scroll.height - inset - box.height) / 2) : 0;
+        scrollToLogical(scroll, scroll.logical + box.top - scroll.top - inset - centering);
+      } else {
+        element2.scrollIntoView({ block: center ? "center" : "start", inline: "nearest", behavior: "instant" });
       }
       return true;
+    }
+    readingInset(position) {
+      const maxInset = Math.max(POSITION_MARGIN, position.height - 52);
+      return Math.min(maxInset, Math.max(POSITION_MARGIN, this.readingObstruction() - position.top + 8));
     }
     scroller() {
       if (!this.root) return;
@@ -2218,6 +2371,14 @@ SOFTWARE.
     composer() {
       const editor = this.editor();
       return editor?.closest('[data-testid="composer-background"], form') ?? editor;
+    }
+    header() {
+      const top = window.visualViewport?.offsetTop ?? 0;
+      return [...document.querySelectorAll(PAGE_HEADER)].find((header) => {
+        if (header.closest(TURN) || !isVisible(header)) return false;
+        const box = header.getBoundingClientRect();
+        return box.top <= top + 32 && box.bottom > top && box.bottom < top + 140;
+      });
     }
     fillDraft(text2) {
       const editor = this.editor();
@@ -2579,7 +2740,12 @@ ${text2}` : text2;
     reachedEnd: "Reached the end of the conversation.",
     noPreviousQuestion: "No earlier question was found in the available history.",
     noNextQuestion: "No later question was found in the available history.",
-    navigationIncomplete: "Navigation did not finish. You can try again."
+    navigationIncomplete: "Navigation did not finish. You can try again.",
+    noticeNextScan: "Loading the next response…",
+    checkingEnd: "Checking playback completion…",
+    collapsePlayer: "Minimize to floating button",
+    openPlayer: "Open reader",
+    continuousReady: "Continuous is on · Press play"
   };
 
   // src/i18n/ja.ts
@@ -2715,7 +2881,12 @@ ${text2}` : text2;
     reachedEnd: "会話の末尾に到達しました。",
     noPreviousQuestion: "読み込める履歴に前の質問が見つかりませんでした。",
     noNextQuestion: "読み込める履歴に次の質問が見つかりませんでした。",
-    navigationIncomplete: "移動が完了しませんでした。もう一度試せます。"
+    navigationIncomplete: "移動が完了しませんでした。もう一度試せます。",
+    noticeNextScan: "次の回答を読み込み中…",
+    checkingEnd: "読み上げの完了を確認中…",
+    collapsePlayer: "フローティングボタンに縮小",
+    openPlayer: "リーダーを開く",
+    continuousReady: "連続再生オン · 再生をタップ"
   };
 
   // src/i18n/zh-CN.ts
@@ -2851,7 +3022,12 @@ ${text2}` : text2;
     reachedEnd: "已到对话末尾。",
     noPreviousQuestion: "当前可加载的范围里没有更早的提问。",
     noNextQuestion: "当前可加载的范围里没有更晚的提问。",
-    navigationIncomplete: "定位尚未完成，可以再试一次。"
+    navigationIncomplete: "定位尚未完成，可以再试一次。",
+    noticeNextScan: "正在等待网页加载下一条回答…",
+    checkingEnd: "正在确认朗读结束…",
+    collapsePlayer: "收起为悬浮球",
+    openPlayer: "打开阅读器",
+    continuousReady: "连续朗读已开启 · 点播放开始"
   };
 
   // src/i18n/zh-TW.ts
@@ -2987,7 +3163,12 @@ ${text2}` : text2;
     reachedEnd: "已到對話結尾。",
     noPreviousQuestion: "目前可載入的範圍內沒有更早的提問。",
     noNextQuestion: "目前可載入的範圍內沒有更晚的提問。",
-    navigationIncomplete: "定位尚未完成，可以再試一次。"
+    navigationIncomplete: "定位尚未完成，可以再試一次。",
+    noticeNextScan: "正在等待網頁載入下一則回答…",
+    checkingEnd: "正在確認朗讀結束…",
+    collapsePlayer: "收起為浮動球",
+    openPlayer: "開啟閱讀器",
+    continuousReady: "連續朗讀已開啟 · 點播放開始"
   };
 
   // src/i18n/index.ts
@@ -3039,7 +3220,9 @@ ${text2}` : text2;
     language: "auto",
     fontScale: 100,
     sleepMinutes: 30,
-    sleepMode: "immediate"
+    sleepMode: "immediate",
+    playerMode: "bar",
+    ball: { side: "right", fraction: 0.4 }
   };
   function nonnegative(value) {
     return typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -3095,6 +3278,7 @@ ${text2}` : text2;
       const rate = value?.rate;
       const fontScale = value?.fontScale;
       const sleepMinutes = value?.sleepMinutes;
+      const ball = record(value?.ball);
       return {
         continuous: value?.continuous === true,
         follow: value?.follow === "off" || value?.follow === "paragraph" ? value.follow : defaults.follow,
@@ -3103,7 +3287,12 @@ ${text2}` : text2;
         language: isLocale(value?.language) ? value.language : defaults.language,
         fontScale: FONT_SCALES.includes(fontScale) ? fontScale : defaults.fontScale,
         sleepMinutes: typeof sleepMinutes === "number" && validSleepMinutes(sleepMinutes) ? sleepMinutes : defaults.sleepMinutes,
-        sleepMode: value?.sleepMode === "finish" ? "finish" : defaults.sleepMode
+        sleepMode: value?.sleepMode === "finish" ? "finish" : defaults.sleepMode,
+        playerMode: value?.playerMode === "ball" ? "ball" : defaults.playerMode,
+        ball: {
+          side: ball?.side === "left" ? "left" : defaults.ball.side,
+          fraction: nonnegative(ball?.fraction) && ball.fraction <= 1 ? ball.fraction : defaults.ball.fraction
+        }
       };
     }
     saveSettings(settings) {
@@ -3144,10 +3333,348 @@ ${text2}` : text2;
   };
 
   // src/ui/reader.css
-  var reader_default = ":host {\n  --surface: #f8f9f6;\n  --control: #e9eeea;\n  --ink: #192622;\n  --muted: #4e625b;\n  --line: #d3dfd8;\n  --accent: #235b4a;\n  --accent-ink: #fff;\n  --danger: #9b3034;\n  --shadow: 0 10px 32px #132c2530;\n  --vw: 100vw;\n  --vh: 100dvh;\n  --vx: 0px;\n  --vb: 0px;\n  --dock: 0px;\n  color-scheme: light;\n  --font-scale: 1;\n  --density: min(1, max(.55, var(--font-scale)));\n  --control-size: max(34px, calc(44px * var(--density)));\n  --control-gap: calc(5px * var(--density));\n  font: calc(14px * var(--font-scale))/1.45 system-ui, -apple-system, sans-serif;\n  color: var(--ink);\n}\n:host([data-dark]) {\n  --surface: #202a26;\n  --control: #303e38;\n  --ink: #edf4ef;\n  --muted: #b5c5bd;\n  --line: #495b52;\n  --accent: #a1dfc6;\n  --accent-ink: #14372b;\n  --danger: #ffabb0;\n  --shadow: 0 10px 32px #0006;\n  color-scheme: dark;\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden] { display: none !important; }\nbutton, select, textarea, input { font: inherit; }\nbutton, select {\n  touch-action: manipulation;\n  border: 0;\n  border-radius: calc(11px * var(--density));\n  background: var(--control);\n  color: var(--ink);\n  cursor: pointer;\n  min-inline-size: var(--control-size);\n  min-block-size: var(--control-size);\n  padding: 0 calc(10px * var(--density));\n}\nbutton:disabled { opacity: .45; cursor: default; }\nbutton:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible {\n  outline: 2px solid var(--accent);\n  outline-offset: 2px;\n}\nbutton.primary { background: var(--accent); color: var(--accent-ink); font-weight: 680; }\nbutton.plain { background: transparent; }\nbutton.danger { color: var(--danger); }\n.bar, .selection, .toast {\n  position: fixed;\n  left: calc(var(--vx) + var(--vw) / 2);\n  transform: translateX(-50%);\n  z-index: 48;\n  width: min(calc(var(--vw) - 16px), 34rem);\n  max-width: calc(var(--vw) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px);\n}\n.bar {\n  --navigation-space: 0px;\n  bottom: calc(max(var(--dock), env(safe-area-inset-bottom, 0px)) + 7px);\n  border: 1px solid var(--line);\n  border-radius: calc(17px * var(--density));\n  box-shadow: var(--shadow);\n  background: var(--surface);\n  overflow: hidden;\n}\n.compact {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) 44px repeat(3, auto);\n  align-items: center;\n  gap: calc(4px * var(--density));\n  padding: var(--control-gap);\n}\n.compact .title {\n  display: flex;\n  flex-direction: column;\n  justify-content: center;\n  text-align: start;\n  min-width: 0;\n}\n.title strong, .title small { display: block; max-width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }\n.title strong { font-size: calc(14px * var(--font-scale)); }\nsmall, .scope, .meta, .status, .time, .empty { color: var(--muted); }\n.title small { font-size: calc(11px * var(--font-scale)); }\n.compact .main-play { border-radius: 50%; padding: 0; min-block-size: 44px; font-size: calc(15px * var(--font-scale)); }\n.compact .entry { padding: 0 calc(7px * var(--density)); font-size: calc(12px * var(--font-scale)); font-weight: 620; }\n.progress-mini { position: absolute; inset: auto 0 0; height: 3px; background: var(--line); }\n.progress-mini > span { display: block; height: 100%; background: var(--accent); width: 0; }\n.expanded {\n  border-bottom: 1px solid var(--line);\n  overflow-y: auto;\n  overscroll-behavior: contain;\n  padding: calc(8px * var(--density)) calc(11px * var(--density)) calc(10px * var(--density));\n  max-height: min(19rem, max(var(--control-size), calc(var(--vh) - var(--dock) - 68px - var(--navigation-space))));\n}\n.seek { display: block; width: 100%; height: var(--control-size); padding: 0; margin: 0; accent-color: var(--accent); }\n.time { display: flex; justify-content: space-between; margin-top: -4px; font-size: calc(12px * var(--font-scale)); font-variant-numeric: tabular-nums; }\n.transport { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: calc(4px * var(--density)); margin: calc(8px * var(--density)) 0; }\n.transport button { padding: 0 3px; font-size: calc(12px * var(--font-scale)); }\n.options, .secondary, .batch, .inline-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: var(--control-gap);\n}\n.options button, .options select, .secondary button { font-size: calc(12px * var(--font-scale)); }\n.options label { display: flex; align-items: center; gap: calc(4px * var(--density)); font-size: calc(12px * var(--font-scale)); color: var(--muted); }\n.secondary { margin-top: var(--control-gap); }\n.status { margin: 4px 0; font-size: calc(12px * var(--font-scale)); overflow-wrap: anywhere; }\n.status:empty { display: none; }\n.setting-debug { margin-inline-start: auto; display: inline-flex; align-items: center; min-height: var(--control-size); gap: calc(4px * var(--density)); color: var(--muted); font-size: calc(12px * var(--font-scale)); }\n.setting-debug input { accent-color: var(--accent); }\n.selection, .toast {\n  width: max-content;\n  max-width: min(calc(var(--vw) - 18px), 34rem);\n  bottom: var(--above-bar, calc(var(--dock) + 66px));\n  box-shadow: var(--shadow);\n  background: var(--surface);\n  border: 1px solid var(--line);\n  border-radius: calc(13px * var(--density));\n  padding: 4px;\n  display: flex;\n  gap: calc(4px * var(--density));\n  align-items: center;\n}\n.selection { z-index: 49; }\n.toast { padding: calc(8px * var(--density)) calc(13px * var(--density)); margin: 0; font-size: calc(13px * var(--font-scale)); z-index: 50; }\n.sheet {\n  position: fixed;\n  inset: auto auto var(--vb) calc(var(--vx) + var(--vw) / 2);\n  transform: translateX(-50%);\n  padding: 0;\n  margin: 0;\n  width: min(var(--vw), 40rem);\n  max-width: 100%;\n  max-height: min(calc(var(--vh) - 9px), 38rem);\n  border: 1px solid var(--line);\n  border-radius: calc(20px * var(--density)) calc(20px * var(--density)) 0 0;\n  background: var(--surface);\n  color: var(--ink);\n  box-shadow: var(--shadow);\n  overflow: hidden;\n}\n.sheet::backdrop { background: #07161272; }\n.sheet-inner { display: flex; flex-direction: column; max-height: min(calc(var(--vh) - 12px), 38rem); min-height: min(calc(19rem * var(--density)), 62dvh); padding-bottom: env(safe-area-inset-bottom, 0px); }\n.sheet-head {\n  padding: calc(7px * var(--density)) calc(11px * var(--density)) calc(3px * var(--density)) calc(15px * var(--density));\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  gap: calc(10px * var(--density));\n  flex: none;\n}\nh2 { font-size: calc(18px * var(--font-scale)); margin: 0; letter-spacing: .01em; }\n.sheet-body { display: flex; flex-direction: column; min-height: 0; flex: 1; }\n.scope { display: flex; justify-content: space-between; align-items: center; gap: var(--control-gap); padding: 0 calc(10px * var(--density)) calc(6px * var(--density)) calc(15px * var(--density)); font-size: calc(12px * var(--font-scale)); flex: none; }\n.scope button { font-size: calc(12px * var(--font-scale)); }\n.sheet-scroll {\n  min-height: 0;\n  flex: 1;\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 0 calc(9px * var(--density)) calc(7px * var(--density));\n  scrollbar-width: thin;\n}\n.row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) max(var(--control-size), calc(49px * var(--density)));\n  gap: var(--control-gap);\n  border-top: 1px solid var(--line);\n  align-items: center;\n}\n.row > button { padding: calc(6px * var(--density)); }\n.row .jump { display: grid; grid-template-columns: 3ch minmax(0, 1fr); text-align: start; align-items: center; gap: calc(10px * var(--density)); background: transparent; }\n.row .ordinal { color: var(--muted); font-size: calc(12px * var(--font-scale)); align-self: start; margin-top: 1px; font-variant-numeric: tabular-nums; }\n.row-title { overflow-wrap: anywhere; }\n.row .row-state { display: block; color: var(--muted); font-size: calc(11px * var(--font-scale)); }\n.row[data-playing] { background: var(--control); }\n.row[data-playing] .row-state { color: var(--accent); font-weight: 650; }\n.row[data-browsing] .ordinal { color: var(--accent); font-weight: 730; }\n.row .row-play { font-size: calc(12px * var(--font-scale)); }\n.batch { flex: none; border-top: 1px solid var(--line); padding: calc(4px * var(--density)) calc(8px * var(--density)); }\n.batch button, .inline-actions button { font-size: calc(12px * var(--font-scale)); }\n.inbox-card { display: grid; grid-template-columns: var(--control-size) minmax(0, 1fr); gap: 3px; border-top: 1px solid var(--line); padding: calc(7px * var(--density)) 0; }\n.check { display: grid; place-items: center; width: var(--control-size); height: var(--control-size); }\n.check input { width: max(14px, calc(19px * var(--density))); height: max(14px, calc(19px * var(--density))); accent-color: var(--accent); }\n.inbox-content { min-width: 0; }\n.inbox-content p { margin: 0 0 4px; overflow-wrap: anywhere; }\n.inbox-content .meta { font-size: calc(11px * var(--font-scale)); }\n.inbox-content blockquote {\n  margin: 5px 0;\n  border-inline-start: 2px solid var(--line);\n  padding: 0 8px;\n  overflow: auto;\n  max-height: 10rem;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n}\ntextarea {\n  display: block;\n  width: 100%;\n  min-height: var(--control-size);\n  resize: vertical;\n  padding: calc(6px * var(--density)) calc(8px * var(--density));\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  color: var(--ink);\n  background: transparent;\n}\n.empty { margin: 12px 8px; padding: 12px 0; }\n.sheet-status { margin: 0; padding: 0 14px; }\n.inline-actions { margin-top: 5px; }\n.manual { padding: 6px 10px; }\n@media (max-height: 440px) {\n\n  .sheet-head { padding-top: 2px; }\n}\n\n.options select { max-inline-size: 100%; }\n.selection { flex-wrap: wrap; }\n.selection button { max-inline-size: 100%; }\n.language-option { max-inline-size: 100%; flex-wrap: wrap; }\n\n.font-option { max-inline-size: 100%; flex-wrap: wrap; }\n.sleep-timer {\n  border-top: 1px solid var(--line);\n  margin-block-start: 6px;\n}\n.sleep-timer summary {\n  min-block-size: var(--control-size);\n  padding: calc(10px * var(--density)) 0;\n  cursor: pointer;\n  touch-action: manipulation;\n}\n.timer-summary { margin-inline-start: 8px; }\n.timer-form {\n  display: flex;\n  flex-wrap: wrap;\n  gap: var(--control-gap);\n}\n.timer-form label {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: var(--control-gap);\n  max-inline-size: 100%;\n}\n.timer-form select { max-inline-size: 100%; }\n.timer-minutes {\n  min-block-size: var(--control-size);\n  inline-size: 5.5em;\n  padding: 0 6px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  color: var(--ink);\n  background: var(--surface);\n}\n.timer-error { align-self: center; color: var(--danger); }\n.timer-error:empty { display: none; }\n\n.bar:has(.reading-navigation:not([hidden])) {\n  --navigation-space: calc(var(--control-size) + 12px * var(--density));\n}\n.bar:has(.navigation-progress:not([hidden])) {\n  --navigation-space: calc(2 * var(--control-size) + 16px * var(--density));\n}\n.reading-navigation {\n  padding: var(--control-gap);\n  border-bottom: 1px solid var(--line);\n}\n.navigation-actions {\n  display: grid;\n  grid-template-columns: repeat(4, minmax(0, 1fr));\n  gap: var(--control-gap);\n}\n.navigation-actions button, .stop-navigation {\n  padding: 0 calc(5px * var(--density));\n  font-size: calc(12px * var(--font-scale));\n}\n.navigation-progress {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: var(--control-gap);\n  margin-top: var(--control-gap);\n}\n.navigation-status {\n  color: var(--muted);\n  margin: 0;\n  min-width: 0;\n  font-size: calc(12px * var(--font-scale));\n}\n";
+  var reader_default = `:host {
+  --surface: #f8f9f6;
+  --control: #e9eeea;
+  --ink: #192622;
+  --muted: #4e625b;
+  --line: #d3dfd8;
+  --accent: #235b4a;
+  --accent-ink: #fff;
+  --danger: #9b3034;
+  --shadow: 0 10px 32px #132c2530;
+  --vw: 100vw;
+  --vh: 100dvh;
+  --vx: 0px;
+  --vy: 0px;
+  --vb: 0px;
+  --player-top: 58px;
+  --player-bottom: 100dvh;
+  --control-top: max(var(--player-top), calc(var(--vy) + env(safe-area-inset-top, 0px) + 6px));
+  --control-bottom: min(var(--player-bottom), calc(var(--vy) + var(--vh) - env(safe-area-inset-bottom, 0px) - 8px));
+  color-scheme: light;
+  --font-scale: 1;
+  --density: min(1, max(.55, var(--font-scale)));
+  --control-size: max(34px, calc(44px * var(--density)));
+  --control-gap: calc(5px * var(--density));
+  font: calc(14px * var(--font-scale))/1.45 system-ui, -apple-system, sans-serif;
+  color: var(--ink);
+}
+:host([data-dark]) {
+  --surface: #202a26;
+  --control: #303e38;
+  --ink: #edf4ef;
+  --muted: #b5c5bd;
+  --line: #495b52;
+  --accent: #a1dfc6;
+  --accent-ink: #14372b;
+  --danger: #ffabb0;
+  --shadow: 0 10px 32px #0006;
+  color-scheme: dark;
+}
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+button, select, textarea, input { font: inherit; }
+button, select {
+  touch-action: manipulation;
+  border: 0;
+  border-radius: calc(11px * var(--density));
+  background: var(--control);
+  color: var(--ink);
+  cursor: pointer;
+  min-inline-size: var(--control-size);
+  min-block-size: var(--control-size);
+  padding: 0 calc(10px * var(--density));
+}
+button:disabled { opacity: .45; cursor: default; }
+button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+button.primary { background: var(--accent); color: var(--accent-ink); font-weight: 680; }
+button.plain { background: transparent; }
+button.danger { color: var(--danger); }
+.bar, .selection, .toast {
+  position: fixed;
+  left: calc(var(--vx) + var(--vw) / 2);
+  transform: translateX(-50%);
+  z-index: 48;
+  width: min(calc(var(--vw) - 16px), 34rem);
+  max-width: calc(var(--vw) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px);
+}
+.bar {
+  top: var(--control-top);
+  display: flex;
+  flex-direction: column;
+  max-height: max(0px, calc(var(--control-bottom) - var(--control-top)));
+  border: 1px solid var(--line);
+  border-radius: calc(17px * var(--density));
+  box-shadow: var(--shadow);
+  background: var(--surface);
+  overflow: hidden;
+}
+.compact {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 44px repeat(3, auto) var(--control-size);
+  flex: none;
+  align-items: center;
+  gap: calc(4px * var(--density));
+  padding: var(--control-gap);
+}
+.compact .title {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  text-align: start;
+  min-width: 0;
+}
+.title strong, .title small { display: block; max-width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.title strong { font-size: calc(14px * var(--font-scale)); }
+small, .scope, .meta, .status, .time, .empty { color: var(--muted); }
+.title small { font-size: calc(11px * var(--font-scale)); }
+.compact .main-play { border-radius: 50%; padding: 0; min-block-size: 44px; font-size: calc(15px * var(--font-scale)); }
+.compact .entry { padding: 0 calc(7px * var(--density)); font-size: calc(12px * var(--font-scale)); font-weight: 620; }
+.minimize { padding: 0; font-size: 1.15rem; }
+.ball {
+  position: fixed;
+  z-index: 48;
+  top: clamp(var(--control-top), var(--ball-top, 40dvh), max(var(--control-top), calc(var(--control-bottom) - 48px)));
+  left: calc(var(--vx) + var(--vw) - 54px - env(safe-area-inset-right, 0px));
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: var(--shadow);
+  font-size: 1.3rem;
+  touch-action: none;
+  user-select: none;
+}
+.ball[data-side="left"] { left: calc(var(--vx) + env(safe-area-inset-left, 0px) + 6px); }
+.ball[data-state="alert"]::after, .ball[data-state="active"]::after {
+  content: '';
+  position: absolute;
+  inset: 8px 8px auto auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.ball[data-state="alert"]::after { background: var(--danger); }
+.progress-mini { position: absolute; inset: auto 0 0; height: 3px; background: var(--line); }
+.progress-mini > span { display: block; height: 100%; background: var(--accent); width: 0; }
+.expanded {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: calc(8px * var(--density)) calc(11px * var(--density)) calc(10px * var(--density));
+  max-height: 19rem;
+}
+.seek { display: block; width: 100%; height: var(--control-size); padding: 0; margin: 0; accent-color: var(--accent); }
+.time { display: flex; justify-content: space-between; margin-top: -4px; font-size: calc(12px * var(--font-scale)); font-variant-numeric: tabular-nums; }
+.transport { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: calc(4px * var(--density)); margin: calc(8px * var(--density)) 0; }
+.transport button { padding: 0 3px; font-size: calc(12px * var(--font-scale)); }
+.options, .secondary, .batch, .inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--control-gap);
+}
+.options button, .options select, .secondary button { font-size: calc(12px * var(--font-scale)); }
+.options label { display: flex; align-items: center; gap: calc(4px * var(--density)); font-size: calc(12px * var(--font-scale)); color: var(--muted); }
+.secondary { margin-top: var(--control-gap); }
+.status { margin: 4px 0; font-size: calc(12px * var(--font-scale)); overflow-wrap: anywhere; }
+.status:empty { display: none; }
+.setting-debug { margin-inline-start: auto; display: inline-flex; align-items: center; min-height: var(--control-size); gap: calc(4px * var(--density)); color: var(--muted); font-size: calc(12px * var(--font-scale)); }
+.setting-debug input { accent-color: var(--accent); }
+.selection, .toast {
+  width: max-content;
+  max-width: min(calc(var(--vw) - 18px), 34rem);
+  bottom: max(var(--hint-bottom, 8px), calc(var(--vb) + env(safe-area-inset-bottom, 0px) + 6px));
+  box-shadow: var(--shadow);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: calc(13px * var(--density));
+  padding: 4px;
+  display: flex;
+  gap: calc(4px * var(--density));
+  align-items: center;
+}
+.selection { z-index: 49; }
+.toast { padding: calc(8px * var(--density)) calc(13px * var(--density)); margin: 0; font-size: calc(13px * var(--font-scale)); z-index: 50; }
+.sheet {
+  position: fixed;
+  inset: auto auto var(--vb) calc(var(--vx) + var(--vw) / 2);
+  transform: translateX(-50%);
+  padding: 0;
+  margin: 0;
+  width: min(var(--vw), 40rem);
+  max-width: 100%;
+  max-height: min(calc(var(--vh) - 9px), 38rem);
+  border: 1px solid var(--line);
+  border-radius: calc(20px * var(--density)) calc(20px * var(--density)) 0 0;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.sheet::backdrop { background: #07161272; }
+.sheet-inner { display: flex; flex-direction: column; max-height: min(calc(var(--vh) - 12px), 38rem); min-height: min(calc(19rem * var(--density)), 62dvh); padding-bottom: env(safe-area-inset-bottom, 0px); }
+.sheet-head {
+  padding: calc(7px * var(--density)) calc(11px * var(--density)) calc(3px * var(--density)) calc(15px * var(--density));
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: calc(10px * var(--density));
+  flex: none;
+}
+h2 { font-size: calc(18px * var(--font-scale)); margin: 0; letter-spacing: .01em; }
+.sheet-body { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.scope { display: flex; justify-content: space-between; align-items: center; gap: var(--control-gap); padding: 0 calc(10px * var(--density)) calc(6px * var(--density)) calc(15px * var(--density)); font-size: calc(12px * var(--font-scale)); flex: none; }
+.scope button { font-size: calc(12px * var(--font-scale)); }
+.sheet-scroll {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 calc(9px * var(--density)) calc(7px * var(--density));
+  scrollbar-width: thin;
+}
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max(var(--control-size), calc(49px * var(--density)));
+  gap: var(--control-gap);
+  border-top: 1px solid var(--line);
+  align-items: center;
+}
+.row > button { padding: calc(6px * var(--density)); }
+.row .jump { display: grid; grid-template-columns: 3ch minmax(0, 1fr); text-align: start; align-items: center; gap: calc(10px * var(--density)); background: transparent; }
+.row .ordinal { color: var(--muted); font-size: calc(12px * var(--font-scale)); align-self: start; margin-top: 1px; font-variant-numeric: tabular-nums; }
+.row-title { overflow-wrap: anywhere; }
+.row .row-state { display: block; color: var(--muted); font-size: calc(11px * var(--font-scale)); }
+.row[data-playing] { background: var(--control); }
+.row[data-playing] .row-state { color: var(--accent); font-weight: 650; }
+.row[data-browsing] .ordinal { color: var(--accent); font-weight: 730; }
+.row .row-play { font-size: calc(12px * var(--font-scale)); }
+.batch { flex: none; border-top: 1px solid var(--line); padding: calc(4px * var(--density)) calc(8px * var(--density)); }
+.batch button, .inline-actions button { font-size: calc(12px * var(--font-scale)); }
+.inbox-card { display: grid; grid-template-columns: var(--control-size) minmax(0, 1fr); gap: 3px; border-top: 1px solid var(--line); padding: calc(7px * var(--density)) 0; }
+.check { display: grid; place-items: center; width: var(--control-size); height: var(--control-size); }
+.check input { width: max(14px, calc(19px * var(--density))); height: max(14px, calc(19px * var(--density))); accent-color: var(--accent); }
+.inbox-content { min-width: 0; }
+.inbox-content p { margin: 0 0 4px; overflow-wrap: anywhere; }
+.inbox-content .meta { font-size: calc(11px * var(--font-scale)); }
+.inbox-content blockquote {
+  margin: 5px 0;
+  border-inline-start: 2px solid var(--line);
+  padding: 0 8px;
+  overflow: auto;
+  max-height: 10rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+textarea {
+  display: block;
+  width: 100%;
+  min-height: var(--control-size);
+  resize: vertical;
+  padding: calc(6px * var(--density)) calc(8px * var(--density));
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+  background: transparent;
+}
+.empty { margin: 12px 8px; padding: 12px 0; }
+.sheet-status { margin: 0; padding: 0 14px; }
+.inline-actions { margin-top: 5px; }
+.manual { padding: 6px 10px; }
+@media (max-height: 440px) {
+
+  .sheet-head { padding-top: 2px; }
+}
+
+.options select { max-inline-size: 100%; }
+.selection { flex-wrap: wrap; }
+.selection button { max-inline-size: 100%; }
+.language-option { max-inline-size: 100%; flex-wrap: wrap; }
+
+.font-option { max-inline-size: 100%; flex-wrap: wrap; }
+.sleep-timer {
+  border-top: 1px solid var(--line);
+  margin-block-start: 6px;
+}
+.sleep-timer summary {
+  min-block-size: var(--control-size);
+  padding: calc(10px * var(--density)) 0;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.timer-summary { margin-inline-start: 8px; }
+.timer-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--control-gap);
+}
+.timer-form label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--control-gap);
+  max-inline-size: 100%;
+}
+.timer-form select { max-inline-size: 100%; }
+.timer-minutes {
+  min-block-size: var(--control-size);
+  inline-size: 5.5em;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+  background: var(--surface);
+}
+.timer-error { align-self: center; color: var(--danger); }
+.timer-error:empty { display: none; }
+
+.reading-navigation {
+  flex: none;
+  padding: var(--control-gap);
+  border-block: 1px solid var(--line);
+}
+.navigation-actions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--control-gap);
+}
+.navigation-actions button, .stop-navigation {
+  padding: 0 calc(5px * var(--density));
+  font-size: calc(12px * var(--font-scale));
+}
+.navigation-progress {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--control-gap);
+  margin-top: var(--control-gap);
+}
+.navigation-status {
+  color: var(--muted);
+  margin: 0;
+  min-width: 0;
+  font-size: calc(12px * var(--font-scale));
+}
+@media (max-width: 340px) {
+  .compact .entry { padding-inline: calc(4px * var(--density)); }
+  .compact .title { padding-inline: calc(5px * var(--density)); }
+}
+`;
 
   // src/ui/mobile.ts
   var HISTORY_PANEL = "__chatgptMobileReaderPanel";
+  var BALL_SIZE = 48;
   function button(label, action, className = "") {
     const node = document.createElement("button");
     node.textContent = label;
@@ -3187,6 +3714,7 @@ ${text2}` : text2;
     root = this.host.attachShadow({ mode: "open" });
     panelId = crypto.randomUUID();
     bar;
+    ball;
     expanded;
     dialog;
     toc;
@@ -3211,8 +3739,12 @@ ${text2}` : text2;
     rowSource;
     signature = "";
     dragging = false;
-    composer;
-    measure = new ResizeObserver(() => this.layout(this.composer));
+    chrome = {};
+    ballDrag;
+    suppressBallClick = false;
+    ballBounds = { x: 0, width: 0, top: 0, travel: 0 };
+    playerFocus;
+    measure = new ResizeObserver(() => this.layout());
     constructor(actions, locale) {
       this.actions = actions;
       this.locale = locale;
@@ -3227,6 +3759,7 @@ ${text2}` : text2;
         this.root.append(sheet2);
       }
       const bar = element("section", "bar");
+      bar.id = "reader-player";
       bar.setAttribute("aria-label", "ChatGPT Mobile Reader");
       bar.hidden = true;
       const expanded = element("div", "expanded");
@@ -3258,7 +3791,14 @@ ${text2}` : text2;
       const progress = element("div", "progress-mini");
       progress.setAttribute("aria-hidden", "true");
       progress.append(element("span"));
-      bar.append(expanded, this.makeNavigation(), compactRow, progress);
+      bar.append(compactRow, this.makeNavigation(), expanded, progress);
+      const ball = button("♫", (event) => {
+        if (!this.suppressBallClick || event.detail === 0) this.changePlayer("bar");
+        this.suppressBallClick = false;
+      }, "ball");
+      ball.hidden = true;
+      ball.setAttribute("aria-controls", bar.id);
+      this.ball = ball;
       const sheet = element("dialog", "sheet");
       sheet.setAttribute("aria-labelledby", "sheet-title");
       const sheetInner = element("div", "sheet-inner");
@@ -3279,7 +3819,7 @@ ${text2}` : text2;
       selection.hidden = true;
       const toast = statusElement("toast");
       toast.hidden = true;
-      this.root.append(bar, sheet, selection, toast);
+      this.root.append(bar, ball, sheet, selection, toast);
       this.bar = this.read(".bar");
       this.expanded = this.read(".expanded");
       this.dialog = this.read(".sheet");
@@ -3295,7 +3835,7 @@ ${text2}` : text2;
         title.setAttribute("aria-expanded", String(!this.expanded.hidden));
         if (this.expanded.hidden) this.navigationOpen = false;
         this.renderNavigation(this.view?.navigating);
-        this.layout(this.composer);
+        this.layout();
       });
       const compact = this.read(".compact");
       const toggle = button("▶", this.actions.toggle, "main-play primary");
@@ -3306,7 +3846,7 @@ ${text2}` : text2;
           this.navigationOpen = false;
         } else this.navigationOpen = !this.navigationOpen;
         this.renderNavigation(this.view?.navigating);
-        this.layout(this.composer);
+        this.layout();
       }, "entry navigation-toggle");
       navigationToggle.setAttribute("aria-controls", "reader-navigation");
       navigationToggle.setAttribute("aria-expanded", "false");
@@ -3314,8 +3854,10 @@ ${text2}` : text2;
         toggle,
         navigationToggle,
         button("", () => this.open("toc"), "entry toc-button"),
-        button(this.t("inbox"), () => this.open("inbox"), "entry inbox-button")
+        button(this.t("inbox"), () => this.open("inbox"), "entry inbox-button"),
+        button("−", () => this.changePlayer("ball"), "minimize")
       );
+      this.installBallDrag();
       const transport = this.read(".transport");
       transport.append(
         button("", () => this.actions.move(-1), "previous"),
@@ -3402,13 +3944,65 @@ ${text2}` : text2;
       this.selectionBar.addEventListener("pointerdown", (event) => event.preventDefault());
       window.addEventListener("popstate", () => this.onBack());
       this.measure.observe(this.bar);
-      window.addEventListener("resize", () => this.layout(this.composer), { passive: true });
-      window.visualViewport?.addEventListener("resize", () => this.layout(this.composer), { passive: true });
-      window.visualViewport?.addEventListener("scroll", () => this.layout(this.composer), { passive: true });
-      document.addEventListener("focusin", () => this.layout(this.composer));
-      document.addEventListener("focusout", () => requestAnimationFrame(() => this.layout(this.composer)));
+      window.addEventListener("resize", () => this.layout(), { passive: true });
+      window.visualViewport?.addEventListener("resize", () => this.layout(), { passive: true });
+      window.visualViewport?.addEventListener("scroll", () => this.layout(), { passive: true });
+      document.addEventListener("focusin", () => this.layout());
+      document.addEventListener("focusout", () => requestAnimationFrame(() => this.layout()));
       this.localize();
       document.body.append(this.host);
+    }
+    changePlayer(mode) {
+      if (mode === "ball") {
+        this.expanded.hidden = true;
+        this.navigationOpen = false;
+        this.read(".title").setAttribute("aria-expanded", "false");
+      }
+      this.playerFocus = mode;
+      this.actions.playerMode(mode);
+    }
+    positionBall(position) {
+      if (!position) return;
+      const { top, travel } = this.ballBounds;
+      this.ball.dataset.side = position.side;
+      this.ball.style.setProperty("--ball-top", `${top + position.fraction * travel}px`);
+    }
+    installBallDrag() {
+      this.ball.addEventListener("pointerdown", (event) => {
+        if (!event.isPrimary || event.button !== 0) return;
+        this.suppressBallClick = false;
+        this.ballDrag = {
+          id: event.pointerId,
+          x: event.clientX,
+          y: event.clientY,
+          offset: event.clientY - this.ball.getBoundingClientRect().top
+        };
+        this.ball.setPointerCapture(event.pointerId);
+      });
+      this.ball.addEventListener("pointermove", (event) => {
+        const drag = this.ballDrag;
+        if (!drag || drag.id !== event.pointerId || !drag.position && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 7) return;
+        const { x, width, top, travel } = this.ballBounds;
+        drag.position = {
+          side: event.clientX < x + width / 2 ? "left" : "right",
+          fraction: travel ? Math.min(1, Math.max(0, (event.clientY - drag.offset - top) / travel)) : 0
+        };
+        this.positionBall(drag.position);
+      });
+      this.ball.addEventListener("pointerup", (event) => {
+        const drag = this.ballDrag;
+        if (!drag || drag.id !== event.pointerId) return;
+        this.ballDrag = void 0;
+        if (drag.position) {
+          this.suppressBallClick = true;
+          this.actions.moveBall(drag.position);
+        }
+      });
+      this.ball.addEventListener("lostpointercapture", () => {
+        if (!this.ballDrag) return;
+        this.ballDrag = void 0;
+        this.positionBall(this.view?.settings.ball);
+      });
     }
     makeNavigation() {
       const nav = element("div", "reading-navigation");
@@ -3521,6 +4115,10 @@ ${text2}` : text2;
       choiceLabel(this.read(".follow"), this.t("follow"));
       choiceLabel(this.read(".language"), this.t("language"));
       choiceLabel(this.read(".font-scale"), this.t("fontScale"));
+      const minimize = this.read(".minimize");
+      minimize.title = this.t("collapsePlayer");
+      choiceLabel(minimize, minimize.title);
+      choiceLabel(this.ball, this.t("openPlayer"));
       text(this.read(".timer-error"), "");
       text(this.closeButton, this.t("close"));
       text(this.selectPlayButton, this.t("playNear"));
@@ -3532,31 +4130,50 @@ ${text2}` : text2;
     get hasPanel() {
       return Boolean(this.panel);
     }
+    get isComposing() {
+      return Boolean(this.chrome.composer?.contains(document.activeElement));
+    }
     owns(event) {
       return event.composedPath().includes(this.host);
     }
-    layout(composer) {
-      if (this.composer !== composer) {
-        if (this.composer) this.measure.unobserve(this.composer);
-        this.composer = composer;
-        if (composer) this.measure.observe(composer);
+    readingObstruction() {
+      if (this.bar.hidden) return 0;
+      const bottom = this.bar.getBoundingClientRect().bottom;
+      if (!this.view?.navigating) return bottom;
+      return bottom - Math.max(0, this.read(".navigation-progress").getBoundingClientRect().bottom - this.read(".navigation-actions").getBoundingClientRect().bottom);
+    }
+    layout(chrome = this.chrome) {
+      for (const part of ["composer", "header"]) {
+        const prior = this.chrome[part];
+        const next = chrome[part];
+        if (prior === next) continue;
+        if (prior) this.measure.unobserve(prior);
+        if (next) this.measure.observe(next);
       }
+      this.chrome = chrome;
       const viewport = window.visualViewport;
       const height = viewport?.height ?? innerHeight;
       const width = viewport?.width ?? innerWidth;
       const x = viewport?.offsetLeft ?? 0;
-      const bottom = Math.max(0, innerHeight - (viewport?.offsetTop ?? 0) - height);
-      const composerTop = composer?.getBoundingClientRect().top ?? innerHeight;
-      const nativeInput = Boolean(composer?.contains(document.activeElement));
-      const obstruction = composerTop >= 0 ? innerHeight - composerTop : 0;
-      this.bar.hidden = !this.view?.id || width < 760 && nativeInput || obstruction > height * 0.72;
+      const y = viewport?.offsetTop ?? 0;
+      const viewportBottom = y + height;
+      const header = chrome.header?.getBoundingClientRect();
+      const composer = chrome.composer?.getBoundingClientRect();
+      const top = Math.max(y + 6, (header?.height ? header.bottom : y + 52) + 6);
+      const bottom = Math.min(viewportBottom, composer && composer.bottom > y ? composer.top : viewportBottom) - 8;
+      const visible = Boolean(this.view?.id) && bottom - top >= BALL_SIZE + 4 && !(width < 760 && this.isComposing);
+      this.bar.hidden = !visible || this.view?.settings.playerMode === "ball";
+      this.ball.hidden = !visible || this.view?.settings.playerMode !== "ball";
+      this.ballBounds = { x, width, top, travel: Math.max(0, bottom - top - BALL_SIZE) };
+      this.positionBall(this.ballDrag?.position ?? this.view?.settings.ball);
       this.host.style.setProperty("--vw", `${width}px`);
       this.host.style.setProperty("--vh", `${height}px`);
       this.host.style.setProperty("--vx", `${x}px`);
-      this.host.style.setProperty("--vb", `${bottom}px`);
-      this.host.style.setProperty("--dock", `${Math.max(bottom, obstruction)}px`);
-      const barTop = this.bar.hidden ? innerHeight - Math.max(bottom, obstruction) : this.bar.getBoundingClientRect().top;
-      this.host.style.setProperty("--above-bar", `${Math.min(innerHeight - 55, Math.max(8, innerHeight - barTop + 6))}px`);
+      this.host.style.setProperty("--vy", `${y}px`);
+      this.host.style.setProperty("--vb", `${Math.max(0, innerHeight - viewportBottom)}px`);
+      this.host.style.setProperty("--player-top", `${top}px`);
+      this.host.style.setProperty("--player-bottom", `${bottom}px`);
+      this.host.style.setProperty("--hint-bottom", `${Math.min(innerHeight - y - 55, Math.max(8, innerHeight - bottom))}px`);
       const pageMode = document.documentElement.dataset.theme ?? document.body?.dataset.theme;
       const classes = document.documentElement.classList;
       this.host.toggleAttribute("data-dark", pageMode === "dark" || classes.contains("dark") || pageMode !== "light" && !classes.contains("light") && matchMedia("(prefers-color-scheme: dark)").matches);
@@ -3576,15 +4193,18 @@ ${text2}` : text2;
         this.selected.clear();
         this.rowKey = this.drawerKey = "";
         if (this.panel) this.dismiss();
-        this.layout(this.composer);
       }
       const state = view.state;
-      const live = ["playing", "loading", "buffering"].includes(state.phase);
+      const live = view.locating || ["playing", "loading", "buffering"].includes(state.phase);
       const action = live ? this.t("pause") : view.canRetry || state.phase === "blocked" ? this.t("resume") : this.t("play");
       text(this.read(".title strong"), view.title);
       const sleepStatus = this.sleepStatus(view.sleep);
       const status = view.sleep.kind === "stopped" && !state.fault ? sleepStatus : view.status || sleepStatus;
-      text(this.read(".title small"), status || (state.ticket ? timeLabel(state.position) : this.t("expand")));
+      const elapsed = state.ticket ? timeLabel(state.position) : "";
+      const modeStatus = view.settings.continuous ? elapsed ? `${this.t("continuous")} · ${elapsed}` : this.t("continuousReady") : elapsed || this.t("expand");
+      text(this.read(".title small"), status || modeStatus);
+      this.ball.dataset.state = state.phase === "blocked" || state.fault ? "alert" : live ? "active" : "idle";
+      this.ball.title = status || this.t("openPlayer");
       text(this.read(".timer-summary"), sleepStatus);
       this.read(".timer-cancel").disabled = view.sleep.kind === "off";
       if (previous?.settings.sleepMinutes !== view.settings.sleepMinutes) {
@@ -3633,6 +4253,12 @@ ${text2}` : text2;
       mode.setAttribute("aria-pressed", String(view.settings.continuous));
       text(mode, view.settings.continuous ? this.t("continuous") : this.t("single"));
       this.renderNavigation(view.navigating);
+      if (previous?.id !== view.id || previous?.settings.playerMode !== view.settings.playerMode || previous?.settings.ball !== view.settings.ball) this.layout();
+      if (this.playerFocus) {
+        const target = this.playerFocus === "ball" ? this.ball : this.read(".title");
+        if (!target.closest("[hidden]")) target.focus({ preventScroll: true });
+        this.playerFocus = void 0;
+      }
       if (this.panel === "toc") this.renderToc(view);
       if (this.panel === "inbox") this.renderInbox(view);
     }
@@ -3905,13 +4531,14 @@ ${text2}` : text2;
     locating: "noticeLocating",
     missing: "noticeMissing",
     "next-locate": "noticeNextLocate",
+    "next-scan": "noticeNextScan",
     "next-gap": "noticeNextGap",
     generating: "noticeGenerating",
     complete: "noticeComplete",
     changed: "noticeChanged"
   };
   var MobileReader = class {
-    adapter = new ChatGPTAdapter();
+    adapter = new ChatGPTAdapter(() => this.ui?.readingObstruction() ?? 0);
     index = new ConversationIndex();
     storage = new StorageAdapter();
     inbox = new ReadingInbox(this.storage);
@@ -3937,7 +4564,7 @@ ${text2}` : text2;
         this.observeSleep(this.engine.snapshot);
         return this.sleep.allowsAutomatic;
       },
-      follows: () => this.follow.enabled && !this.ui?.hasPanel,
+      follows: () => this.follow.enabled && this.canFollowOnPage,
       changed: (value) => this.changed(value),
       debug: (event) => {
         if (this.settings.debug) console.debug("[ChatGPT Mobile Reader] " + event);
@@ -3973,7 +4600,10 @@ ${text2}` : text2;
           this.updateSettings({ rate });
           this.queue.rate(rate);
         },
-        continuous: () => this.updateSettings({ continuous: !this.settings.continuous }),
+        continuous: () => {
+          this.updateSettings({ continuous: !this.settings.continuous });
+          this.queue.onModeChange();
+        },
         follow: (follow) => {
           this.updateSettings({ follow });
           if (follow !== "off" && this.queue.trackId) void this.returnTo();
@@ -3982,6 +4612,8 @@ ${text2}` : text2;
         debug: (debug) => this.updateSettings({ debug }),
         language: (language) => this.updateSettings({ language }),
         fontScale: (fontScale) => this.updateSettings({ fontScale }),
+        playerMode: (playerMode) => this.updateSettings({ playerMode }),
+        moveBall: (ball) => this.updateSettings({ ball }),
         startSleep: (minutes, mode) => this.startSleep(minutes, mode),
         cancelSleep: () => this.cancelSleep(),
         returnTo: () => void this.returnTo(),
@@ -4075,7 +4707,7 @@ ${text2}` : text2;
       window.addEventListener("storage", (event) => {
         if (this.adapter.id && this.storage.matchesStorageChange(this.adapter.id, event.key)) this.reloadItems();
       });
-      matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => this.ui?.layout(this.adapter.composer()));
+      matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => this.ui?.layout());
     }
     nativeHistory(id, update) {
       const buffered = this.pendingHistory.get(id) ?? [];
@@ -4112,7 +4744,7 @@ ${text2}` : text2;
         const page2 = this.adapter.snapshot();
         this.index.update(page2.turns, page2.busy, page2.newest);
         this.queue.refresh();
-        this.ui?.layout(this.adapter.composer());
+        this.ui?.layout({ composer: this.adapter.composer(), header: this.adapter.header() });
         this.render();
       } finally {
         this.syncing = false;
@@ -4121,10 +4753,13 @@ ${text2}` : text2;
     changed(value) {
       if (this.observeSleep(value)) value = this.engine.snapshot;
       this.snapshot = value;
-      if (!this.ui?.hasPanel) this.follow.update(value);
+      if (this.canFollowOnPage) this.follow.update(value);
       this.savePosition(value);
       this.updateMediaControls(value);
       this.render();
+    }
+    get canFollowOnPage() {
+      return !this.ui?.hasPanel && !this.ui?.isComposing;
     }
     savePosition(value, force = false) {
       const ticket = value.ticket;
@@ -4189,7 +4824,7 @@ ${text2}` : text2;
       if (value.phase === "blocked") return this.t("blocked");
       if (value.fault) return this.t(FAULT[value.fault]);
       if (value.phase === "loading") return this.t("loading");
-      if (value.phase === "buffering") return this.t("buffering");
+      if (value.phase === "buffering") return this.t(value.checkingEnd ? "checkingEnd" : "buffering");
       if (value.phase === "ended") return this.t("ended");
       return "";
     }
@@ -4214,6 +4849,7 @@ ${text2}` : text2;
           sleep: this.sleep.view(),
           status: this.currentStatus() || (bookmark ? this.t("resumePrevious", { time: timeLabel(bookmark.seconds) }) : ""),
           canRetry,
+          locating: this.queue.locating,
           canReturn: Boolean(track),
           canStart: Boolean(track || bookmark || this.index.rows.some((entry) => entry.answer?.state === "ready")),
           suspended: this.follow.suspended && this.settings.follow !== "off",
@@ -4232,7 +4868,7 @@ ${text2}` : text2;
       const id = this.adapter.id;
       if (!id) return;
       this.stopMovement();
-      if (!isActivePlayback(this.engine.snapshot.phase) && this.queue.notice !== "locating") this.beforeManualPlayback();
+      if (!isActivePlayback(this.engine.snapshot.phase) && !this.queue.locating) this.beforeManualPlayback();
       if (this.queue.toggle()) return;
       const saved = this.storage.checkpoint(id);
       if (saved) {

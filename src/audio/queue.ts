@@ -3,7 +3,7 @@ import type { ChatGPTAdapter } from '../chatgpt/site.ts';
 import type { Ticket } from './capture.ts';
 import type { AudioEngine, Playback, Target } from './engine.ts';
 
-type Notice = 'locating' | 'missing' | 'next-locate' | 'next-gap' | 'generating' | 'complete' | 'changed';
+type Notice = 'locating' | 'next-scan' | 'missing' | 'next-locate' | 'next-gap' | 'generating' | 'complete' | 'changed';
 
 interface Intent {
   id: string;
@@ -32,7 +32,9 @@ export class PlaybackQueue {
   private operation?: AbortController;
   private intent?: Intent;
   private waiting?: 'generating' | 'locate' | 'gap';
-  private started = false;
+  private forward?: { controller: AbortController; manual: boolean };
+  private searched?: Ticket;
+  private scheduled?: Ticket;
   private revision = 0;
   private lastPhase?: Playback['phase'];
   notice?: Notice;
@@ -63,7 +65,8 @@ export class PlaybackQueue {
     this.currentTicket = undefined;
     this.intent = undefined;
     this.notice = this.waiting = undefined;
-    this.started = false;
+    this.stopForward();
+    this.searched = this.scheduled = undefined;
     this.lastPhase = undefined;
     this.engine.clear();
     this.publish();
@@ -92,7 +95,6 @@ export class PlaybackQueue {
     this.reset();
     if (!this.options.permitsNewPlayback()) return;
     this.intent = intent;
-    this.started = false;
     const controller = new AbortController();
     this.operation = controller;
     let row = this.index.get(intent.id);
@@ -175,14 +177,38 @@ export class PlaybackQueue {
       this.publish();
       return;
     }
-    if (!this.intent || !this.waiting || this.engine.snapshot.phase !== 'ended') return;
-    const next = this.index.step(this.intent.id, 1);
-    if (this.waiting === 'generating' && next.kind === 'track' && this.options.continuous()) {
-      this.waiting = undefined;
-      queueMicrotask(() => {
-        if (this.engine.snapshot.phase === 'ended' && this.options.continuous()) this.advance(1, false);
-      });
+    const ticket = this.currentTicket;
+    if (!ticket || !this.waiting || this.forward || this.engine.snapshot.phase !== 'ended') return;
+    const next = this.index.step(ticket.id, 1);
+    if ((next.kind === 'track' && (next.row.mounted || this.options.follows()))
+        || next.kind === 'end' || (this.waiting === 'generating' && next.kind !== 'generating')) this.scheduleAdvance(ticket);
+  }
+
+  onModeChange(): void {
+    const ticket = this.currentTicket;
+    if (!this.options.continuous()) {
+      if (this.forward?.manual) return;
+      this.stopForward();
+      if (this.waiting) {
+        this.waiting = this.notice = undefined;
+        this.publish();
+      }
+      return;
     }
+    if (ticket && this.engine.snapshot.phase === 'ended') {
+      this.searched = undefined;
+      this.scheduleAdvance(ticket);
+    }
+  }
+
+  private scheduleAdvance(ticket: Ticket): void {
+    if (!this.options.continuous() || this.scheduled === ticket) return;
+    this.scheduled = ticket;
+    queueMicrotask(() => {
+      if (this.scheduled !== ticket) return;
+      this.scheduled = undefined;
+      if (this.isCurrent(ticket) && this.engine.snapshot.phase === 'ended' && this.options.continuous()) this.advance(1, false);
+    });
   }
 
   onMedia(value: Playback): void {
@@ -192,13 +218,7 @@ export class PlaybackQueue {
     if (this.lastPhase === value.phase) return;
     this.lastPhase = value.phase;
     this.options.debug(value.fault ? `${value.phase}/${value.fault}` : value.phase);
-    if (value.phase === 'playing') this.started = true;
-    if (value.phase === 'ended' && this.started && this.options.continuous()) {
-      const ticket = value.ticket;
-      queueMicrotask(() => {
-        if (this.isCurrent(ticket) && this.engine.snapshot.phase === 'ended' && this.options.continuous()) this.advance(1, false);
-      });
-    }
+    if (value.phase === 'ended') this.scheduleAdvance(value.ticket);
     if (value.phase === 'error') {
       const ticket = value.ticket;
       queueMicrotask(() => this.recover(ticket));
@@ -230,6 +250,12 @@ export class PlaybackQueue {
   }
 
   advance(direction: -1 | 1, manual = true): void {
+    if (manual && direction === -1 && this.forward) this.cancelLocate();
+    this.advanceFromCurrent(direction, manual, true);
+  }
+
+  private advanceFromCurrent(direction: -1 | 1, manual: boolean, allowSearch: boolean): void {
+    if (this.forward) return;
     const id = this.intent?.id;
     if (!id) return;
     this.options.sync();
@@ -243,13 +269,48 @@ export class PlaybackQueue {
       }
       return;
     }
+    const ticket = this.currentTicket;
+    if (direction === 1 && ticket && allowSearch && (manual || this.searched !== ticket)
+        && (manual || this.options.follows()) && (step.kind === 'gap' || (step.kind === 'end' && !this.index.complete))) {
+      void this.searchForward(ticket, manual);
+      return;
+    }
     if (direction < 0 && step.kind === 'end') return;
     this.notice = step.kind === 'generating' ? 'generating' : step.kind === 'end' ? 'complete' : 'next-gap';
     this.waiting = step.kind === 'generating' ? 'generating' : step.kind === 'gap' ? 'gap' : undefined;
     this.publish();
   }
 
+  private async searchForward(ticket: Ticket, manual: boolean): Promise<void> {
+    const controller = new AbortController();
+    this.forward = { controller, manual };
+    this.searched = ticket;
+    this.waiting = 'gap';
+    this.notice = 'next-scan';
+    this.publish();
+    try {
+      await this.adapter.navigation.seekFollowing(ticket.id, controller.signal, () => {
+        if (!manual && !this.options.follows()) this.cancelLocate();
+        else this.options.sync();
+      }, () => {
+        const step = this.index.step(ticket.id, 1);
+        return step.kind === 'track' || step.kind === 'generating';
+      }, () => this.relative(ticket.id));
+    } finally {
+      if (this.forward?.controller === controller) this.forward = undefined;
+    }
+    if (controller.signal.aborted || !this.isCurrent(ticket) || (!manual && !this.options.continuous())) return;
+    this.advanceFromCurrent(1, manual, false);
+  }
+
+  private stopForward(): void {
+    this.forward?.controller.abort();
+    this.forward = undefined;
+  }
+
   pause(): void {
+    this.stopForward();
+    this.scheduled = undefined;
     this.waiting = undefined;
     this.notice = undefined;
     if (this.engine.snapshot.phase === 'idle' && this.operation) {
@@ -265,7 +326,7 @@ export class PlaybackQueue {
   toggle(): boolean {
     const phase = this.engine.snapshot.phase;
     if (!this.intent) return false;
-    if (phase === 'playing' || phase === 'loading' || phase === 'buffering' || this.notice === 'locating') {
+    if (phase === 'playing' || phase === 'loading' || phase === 'buffering' || this.locating) {
       this.pause();
     } else if (phase === 'blocked' || phase === 'paused') {
       this.engine.resume();
@@ -276,6 +337,8 @@ export class PlaybackQueue {
     } else this.retry();
     return true;
   }
+
+  get locating(): boolean { return this.notice === 'locating' || Boolean(this.forward); }
 
   retry(): void {
     const intent = this.intent;
@@ -292,6 +355,12 @@ export class PlaybackQueue {
   }
 
   cancelLocate(): void {
+    if (this.forward) {
+      this.stopForward();
+      this.notice = 'next-gap';
+      this.publish();
+      return;
+    }
     if (this.notice !== 'locating') return;
     this.operation?.abort();
     this.notice = 'missing';
