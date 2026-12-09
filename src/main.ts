@@ -3,6 +3,7 @@ import { AudioEngine, type Playback, type Target } from './audio/engine.ts';
 import { isActivePlayback, SleepTimer, type SleepMode } from './audio/sleep.ts';
 import { PlaybackQueue } from './audio/queue.ts';
 import { ChatGPTAdapter } from './chatgpt/site.ts';
+import { ReadingChrome } from './chatgpt/chrome.ts';
 import type { NavigationTarget } from './chatgpt/navigation.ts';
 import { ConversationIndex, type HistoryUpdate } from './chatgpt/index.ts';
 import { FollowReading } from './reading/follow.ts';
@@ -13,6 +14,7 @@ import { resolveLocale, translator, type MessageKey } from './i18n/index.ts';
 import { MobileUI } from './ui/mobile.ts';
 
 interface SavedSelection { id: string; quote: Quote; fraction?: number; truncated: boolean }
+const CONTROLS_SWIPE_DISTANCE = 20;
 const FAULT = {
   startup: 'faultStartup',
   interrupted: 'faultInterrupted',
@@ -65,6 +67,9 @@ class MobileReader {
     debug: event => { if (this.settings.debug) console.debug('[ChatGPT Mobile Reader] ' + event); },
   });
   private ui?: MobileUI;
+  private readingChrome?: ReadingChrome;
+  private readonly touch = navigator.maxTouchPoints > 0 || matchMedia('(any-pointer: coarse)').matches;
+  private controlsRevealed = false;
   private snapshot: Playback = this.engine.snapshot;
   private pendingHistory = new Map<string, HistoryUpdate[]>();
   private items: InboxItem[] = [];
@@ -88,6 +93,7 @@ class MobileReader {
   }
 
   private mount(): void {
+    this.readingChrome = new ReadingChrome();
     this.ui = new MobileUI({
       toggle: () => this.toggle(),
       move: delta => this.moveTrack(delta),
@@ -105,7 +111,14 @@ class MobileReader {
       debug: debug => this.updateSettings({ debug }),
       language: language => this.updateSettings({ language }),
       fontScale: fontScale => this.updateSettings({ fontScale }),
-      playerMode: playerMode => this.updateSettings({ playerMode }),
+      immersive: immersive => {
+        this.updateSettings({ immersive });
+        this.showPageControls(!immersive);
+      },
+      playerMode: playerMode => {
+        if (playerMode === 'bar') this.showPageControls(true);
+        this.updateSettings({ playerMode });
+      },
       moveBall: ball => this.updateSettings({ ball }),
       startSleep: (minutes, mode) => this.startSleep(minutes, mode),
       cancelSleep: () => this.cancelSleep(),
@@ -132,10 +145,11 @@ class MobileReader {
       remove: ids => this.remove(ids),
       copy: items => void this.copy(items),
       fill: items => {
+        this.showPageControls(true);
         if (this.adapter.fillDraft(combineQuestions(items, this.t))) this.ui?.message(this.t('draftFilled'));
         else this.ui?.message(this.t('draftMissing'));
       },
-    }, this.locale);
+    }, this.locale, this.touch);
     this.adapter.watch(() => this.routeChanged(), () => this.refresh());
     this.reloadItems();
     this.queue.rate(this.settings.rate);
@@ -164,18 +178,33 @@ class MobileReader {
       this.render();
     };
     document.addEventListener('wheel', suspend, { capture: true, passive: true });
-    let start: { x: number; y: number } | undefined;
+    let start: { id: number; x: number; y: number; controls: boolean; suspended: boolean } | undefined;
     document.addEventListener('touchstart', event => {
-      const touch = event.touches[0];
-      start = touch ? { x: touch.clientX, y: touch.clientY } : undefined;
+      const touch = event.touches.length === 1 ? event.touches[0] : undefined;
+      const controls = this.touch && this.settings.immersive && this.readingChrome?.startsInThread(event.target)
+        && !this.ui?.hasPanel && (window.getSelection()?.isCollapsed ?? true);
+      start = touch && !this.ui?.owns(event)
+        ? { id: touch.identifier, x: touch.clientX, y: touch.clientY, controls: Boolean(controls), suspended: false }
+        : undefined;
     }, { passive: true });
     document.addEventListener('touchmove', event => {
       const touch = event.touches[0];
-      if (start && touch && Math.hypot(touch.clientY - start.y, touch.clientX - start.x) > 12) {
-        start = undefined;
+      if (!start || event.touches.length !== 1 || touch.identifier !== start.id) return;
+      const x = touch.clientX - start.x;
+      const y = touch.clientY - start.y;
+      if (!start.suspended && Math.hypot(x, y) > 12) {
+        start.suspended = true;
         suspend(event);
       }
+      if (start.controls && Math.abs(y) >= CONTROLS_SWIPE_DISTANCE && Math.abs(y) > Math.abs(x) * 1.4
+          && !this.ui?.hasPanel && !this.ui?.isComposing && (window.getSelection()?.isCollapsed ?? true)) {
+        start = undefined;
+        this.showPageControls(y < 0);
+      }
     }, { passive: true });
+    const endTouch = () => { start = undefined; };
+    document.addEventListener('touchend', endTouch, { passive: true });
+    document.addEventListener('touchcancel', endTouch, { passive: true });
     document.addEventListener('keydown', event => {
       if (/^(PageUp|PageDown|Home|End|ArrowUp|ArrowDown)$/.test(event.key)
           && !(event.target instanceof Element && event.target.closest('textarea,input,[contenteditable="true"]'))) suspend(event);
@@ -210,6 +239,8 @@ class MobileReader {
   }
 
   private routeChanged(): void {
+    this.controlsRevealed = false;
+    this.readingChrome?.update({}, false);
     this.savePosition(this.snapshot, true);
     this.queue.reset();
     this.index.reset();
@@ -237,9 +268,26 @@ class MobileReader {
       const page = this.adapter.snapshot();
       this.index.update(page.turns, page.busy, page.newest);
       this.queue.refresh();
-      this.ui?.layout({ composer: this.adapter.composer(), header: this.adapter.header() });
+      this.layoutPageControls();
       this.render();
     } finally { this.syncing = false; }
+  }
+
+  private showPageControls(show: boolean): void {
+    this.controlsRevealed = show;
+    this.layoutPageControls();
+    this.render();
+  }
+
+  private layoutPageControls(): void {
+    const page = this.adapter.pageChrome();
+    const hide = this.touch && this.settings.immersive && this.index.rows.length > 0 && !this.controlsRevealed
+      && !page.composer?.contains(document.activeElement);
+    const immersive = this.readingChrome?.update(page, hide, () => {
+      const id = this.adapter.browsing();
+      return id ? this.adapter.body(id) : undefined;
+    });
+    this.ui?.layout({ header: page.header, composer: page.composer, immersive });
   }
 
   private changed(value: Playback): void {

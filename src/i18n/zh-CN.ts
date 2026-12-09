@@ -24,6 +24,7 @@ export const simplified = {
   single: "单条朗读",
   continuous: "连续朗读",
   debug: "调试",
+  immersive: "沉浸阅读",
   returnAudio: "回到朗读",
   resumeFollow: "回到朗读 · 恢复跟随",
   mark: "标记",

@@ -1,4 +1,5 @@
 import { summarize, type Message, type Turn } from './index.ts';
+import { READER_HIDDEN, type PageChrome } from './chrome.ts';
 import { ConversationNavigation, POSITION_MARGIN, scrollPosition, scrollToLogical, wait, type ScrollPosition } from './navigation.ts';
 
 const TURN = '[data-turn-key], [data-testid^="conversation-turn-"], [data-turn-id]';
@@ -21,6 +22,7 @@ const MORE = 'button[data-testid="more-turn-action-button"],button[data-testid="
 const GENERATING = '[data-testid="stop-button"], [data-testid="stop-generating-button"]';
 const HIDDEN = '[hidden], [inert], [aria-hidden="true"], [data-state="inactive"]';
 const EDITOR = '#prompt-textarea, textarea[data-testid="prompt-textarea"], [contenteditable][data-testid="prompt-textarea"]';
+const THREAD_FOOTER = '#thread-bottom-container, [data-testid="thread-bottom-container"], .thread-bottom-container';
 const PAGE_HEADER = '#page-header, [data-testid="chat-header"], [data-testid="conversation-header"], main header, [role="banner"]';
 const OBSERVED_ATTRIBUTES = [
   'data-message-id', 'data-turn-id', 'data-turn-key', 'data-turn-index', SEARCH_IDS,
@@ -47,6 +49,10 @@ export function conversationId(pathname = location.pathname): string | undefined
 export function isVisible(element: HTMLElement): boolean {
   return !element.closest(HIDDEN) && element.getClientRects().length > 0
     && getComputedStyle(element).visibility !== 'hidden';
+}
+
+function hiddenForReading(element: HTMLElement): boolean {
+  return Boolean(element.closest(READER_HIDDEN) && !element.closest(HIDDEN));
 }
 
 function excerpt(root: HTMLElement): string {
@@ -358,18 +364,32 @@ export class ChatGPTAdapter {
     if (documentScroller instanceof HTMLElement) return scrollPosition(documentScroller);
   }
 
-  editor(): HTMLElement | undefined {
-    return [...document.querySelectorAll<HTMLElement>(EDITOR)].filter(isVisible).at(-1);
+  private editor(includeReadingHidden = false): HTMLElement | undefined {
+    return [...document.querySelectorAll<HTMLElement>(EDITOR)]
+      .filter(editor => isVisible(editor) || (includeReadingHidden && hiddenForReading(editor))).at(-1);
   }
 
-  composer(): HTMLElement | undefined {
-    const editor = this.editor();
-    return editor?.closest<HTMLElement>('[data-testid="composer-background"], form') ?? editor;
+  pageChrome(): PageChrome {
+    const thread = this.root;
+    if (!thread) return {};
+    const scroller = this.scroller()?.element;
+    const editor = this.editor(true);
+    const footer = editor?.closest<HTMLElement>(THREAD_FOOTER)
+      ?? editor?.closest<HTMLElement>('#thread-bottom')
+      ?? editor?.closest<HTMLElement>('form')
+      ?? editor?.closest<HTMLElement>('[data-testid="composer-background"]') ?? editor;
+    return {
+      header: this.header(thread, scroller),
+      composer: footer?.contains(thread) || (scroller && footer?.contains(scroller)) ? undefined : footer,
+      scroller, thread,
+    };
   }
 
-  header(): HTMLElement | undefined {
+  private header(thread: HTMLElement, scroller?: HTMLElement): HTMLElement | undefined {
     const top = window.visualViewport?.offsetTop ?? 0;
     return [...document.querySelectorAll<HTMLElement>(PAGE_HEADER)].find(header => {
+      if (header.contains(thread) || (scroller && header.contains(scroller))) return false;
+      if (hiddenForReading(header)) return true;
       if (header.closest(TURN) || !isVisible(header)) return false;
       const box = header.getBoundingClientRect();
       return box.top <= top + 32 && box.bottom > top && box.bottom < top + 140;

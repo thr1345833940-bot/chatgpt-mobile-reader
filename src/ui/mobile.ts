@@ -11,7 +11,7 @@ const HISTORY_PANEL = '__chatgptMobileReaderPanel';
 const BALL_SIZE = 48;
 type Panel = 'toc' | 'inbox';
 
-interface PageChrome { header?: HTMLElement; composer?: HTMLElement }
+interface PageChrome { header?: HTMLElement; composer?: HTMLElement; immersive?: boolean }
 interface BallDrag { id: number; x: number; y: number; offset: number; position?: BallPosition }
 
 interface Actions {
@@ -24,6 +24,7 @@ interface Actions {
   debug(on: boolean): void;
   language(preference: LanguagePreference): void;
   fontScale(scale: Settings['fontScale']): void;
+  immersive(on: boolean): void;
   playerMode(mode: Settings['playerMode']): void;
   moveBall(position: BallPosition): void;
   startSleep(minutes: number, mode: SleepMode): void;
@@ -144,7 +145,7 @@ export class MobileUI {
   private playerFocus?: Settings['playerMode'];
   private measure = new ResizeObserver(() => this.layout());
 
-  constructor(actions: Actions, locale: Locale) {
+  constructor(actions: Actions, locale: Locale, touch: boolean) {
     this.actions = actions;
     this.locale = locale;
     this.t = translator(locale);
@@ -303,6 +304,12 @@ export class MobileUI {
     options.append(rate, mode, follow, languageOption, fontOption);
 
     const secondary = this.read('.secondary');
+    const reading = element('label', 'setting-reading');
+    reading.hidden = !touch;
+    const immersive = element('input', 'immersive');
+    immersive.type = 'checkbox';
+    immersive.addEventListener('change', () => this.actions.immersive(immersive.checked));
+    reading.append(immersive, element('span', 'immersive-label'));
     const debug = document.createElement('label');
     debug.className = 'setting-debug';
     const check = document.createElement('input');
@@ -315,7 +322,7 @@ export class MobileUI {
       button('', this.actions.mark, 'mark'),
       button('', this.actions.download, 'download'),
       button(this.t('retry'), this.actions.retry, 'retry'),
-      debug,
+      reading, debug,
     );
 
     this.expanded.append(this.makeSleepControls());
@@ -479,7 +486,7 @@ export class MobileUI {
       '.jump-previous': 'questionPrevious', '.jump-next': 'questionNext', '.stop-navigation': 'stopNavigation',
       '.back10': 'backTen', '.ahead10': 'forwardTen', '.mark': 'mark',
       '.download': 'download', '.debug-label': 'debug', '.save-selection': 'saveSelection',
-      '.language-label': 'language', '.font-label': 'fontScale',
+      '.language-label': 'language', '.font-label': 'fontScale', '.immersive-label': 'immersive',
       '.timer-label': 'sleepTimer', '.timer-minutes-label': 'timerMinutes', '.timer-mode-label': 'timerMode',
       '.timer-mode [value="immediate"]': 'timerImmediate', '.timer-mode [value="finish"]': 'timerFinish',
       '.timer-start': 'timerStart', '.timer-cancel': 'timerCancel',
@@ -537,11 +544,13 @@ export class MobileUI {
     const viewportBottom = y + height;
     const header = chrome.header?.getBoundingClientRect();
     const composer = chrome.composer?.getBoundingClientRect();
-    const top = Math.max(y + 6, (header?.height ? header.bottom : y + 52) + 6);
+    const top = Math.max(y + 6, (header?.height ? header.bottom : y + (chrome.immersive ? 0 : 52)) + 6);
     const bottom = Math.min(viewportBottom, composer && composer.bottom > y ? composer.top : viewportBottom) - 8;
     const visible = Boolean(this.view?.id) && bottom - top >= BALL_SIZE + 4 && !(width < 760 && this.isComposing);
-    this.bar.hidden = !visible || this.view?.settings.playerMode === 'ball';
-    this.ball.hidden = !visible || this.view?.settings.playerMode !== 'ball';
+    const floating = chrome.immersive || this.view?.settings.playerMode === 'ball';
+    const focusBall = visible && floating && this.bar.contains(this.root.activeElement);
+    this.bar.hidden = !visible || floating;
+    this.ball.hidden = !visible || !floating;
     this.ballBounds = { x, width, top, travel: Math.max(0, bottom - top - BALL_SIZE) };
     this.positionBall(this.ballDrag?.position ?? this.view?.settings.ball);
     this.host.style.setProperty('--vw', `${width}px`);
@@ -552,6 +561,7 @@ export class MobileUI {
     this.host.style.setProperty('--player-top', `${top}px`);
     this.host.style.setProperty('--player-bottom', `${bottom}px`);
     this.host.style.setProperty('--hint-bottom', `${Math.min(innerHeight - y - 55, Math.max(8, innerHeight - bottom))}px`);
+    if (focusBall) this.ball.focus({ preventScroll: true });
     const pageMode = document.documentElement.dataset.theme ?? document.body?.dataset.theme;
     const classes = document.documentElement.classList;
     this.host.toggleAttribute('data-dark', pageMode === 'dark' || classes.contains('dark')
@@ -631,6 +641,7 @@ export class MobileUI {
     this.read<HTMLSelectElement>('.rate').value = String(view.settings.rate);
     this.read<HTMLSelectElement>('.follow').value = view.settings.follow;
     this.read<HTMLSelectElement>('.language').value = view.settings.language;
+    this.read<HTMLInputElement>('.immersive').checked = view.settings.immersive;
     this.read<HTMLInputElement>('.debug').checked = view.settings.debug;
     const mode = this.read('.mode');
     mode.setAttribute('aria-pressed', String(view.settings.continuous));

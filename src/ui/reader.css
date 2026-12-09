@@ -154,8 +154,9 @@ small, .scope, .meta, .status, .time, .empty { color: var(--muted); }
 .secondary { margin-top: var(--control-gap); }
 .status { margin: 4px 0; font-size: calc(12px * var(--font-scale)); overflow-wrap: anywhere; }
 .status:empty { display: none; }
-.setting-debug { margin-inline-start: auto; display: inline-flex; align-items: center; min-height: var(--control-size); gap: calc(4px * var(--density)); color: var(--muted); font-size: calc(12px * var(--font-scale)); }
-.setting-debug input { accent-color: var(--accent); }
+.setting-reading, .setting-debug { display: inline-flex; align-items: center; min-height: var(--control-size); gap: calc(4px * var(--density)); color: var(--muted); font-size: calc(12px * var(--font-scale)); }
+.setting-debug { margin-inline-start: auto; }
+.setting-reading input, .setting-debug input { accent-color: var(--accent); }
 .selection, .toast {
   width: max-content;
   max-width: min(calc(var(--vw) - 18px), 34rem);

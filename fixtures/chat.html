@@ -17,6 +17,10 @@
   .draft { position:fixed; bottom:12px; left:12px; right:12px; margin-inline:auto; max-width: 720px; }
   #prompt-textarea { width:100%; min-height:54px; font:inherit; padding:8px; border-radius: 14px; border:1px solid #95a79f; }
   [role="menu"] { position: fixed; top: 50px; right: 8px; padding: 8px; background: Canvas; border: 1px solid #aab8b4; z-index: 100; }
+  .stacked main { display:flex; flex-direction:column; height:100dvh; }
+  .stacked .thread-scroll-container { position:relative; inset:auto; flex:1; min-height:0; }
+  .stacked #thread-bottom-container { padding:8px 12px; }
+  .stacked .draft { position:static; }
 </style>
 <main>
   <header>ChatGPT 测试对话</header>
@@ -41,6 +45,16 @@
   const seconds = Number(params.get('seconds') || 14);
   const articleHeight = 345;
   const draft = document.querySelector('form');
+  let footer = draft;
+  if (params.has('stacked')) {
+    document.documentElement.classList.add('stacked');
+    footer = document.createElement('div');
+    footer.id = 'thread-bottom-container';
+    const note = document.createElement('small');
+    note.textContent = '核对重要信息';
+    draft.before(footer);
+    footer.append(draft, note);
+  }
   let conversation = location.pathname.split('/').at(-1);
   let scroller, feed, active, lastWindow, pageTimer, windowTimer;
   let loaded = older ? Math.min(count, 15) : count;
@@ -228,7 +242,7 @@
     feed.className = 'feed' + (virtual ? ' virtual' : '');
     if (virtual) feed.style.height = loaded * articleHeight + 'px';
     scroller.append(feed);
-    document.querySelector('main').prepend(scroller);
+    footer.before(scroller);
     if (!reverse && virtual) scroller.scrollTop = scroller.scrollHeight;
     if (generating >= 0) {
       const stop = document.createElement('button');

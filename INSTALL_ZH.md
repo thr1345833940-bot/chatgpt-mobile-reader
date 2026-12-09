@@ -3,12 +3,16 @@
 ## Firefox Android 安装
 
 1. 在 Firefox 的扩展管理中安装 Tampermonkey。 [Firefox Android 的 Tampermonkey](https://addons.mozilla.org/zh-CN/android/addon/tampermonkey/)
-2. 把安装脚本保存到手机。 [下载 chatgpt-mobile-reader.user.js](https://github.com/thr1345833940-bot/chatgpt-mobile-reader/releases/download/v0.5.0/chatgpt-mobile-reader.user.js)
-3. 在 Tampermonkey 控制台打开安装文件或选择「添加新脚本」。Firefox 若把文件显示为普通文本，在编辑器中粘贴整个文件，连同开头的 UserScript 元数据，然后保存。脚本名称应显示为 **ChatGPT Mobile Reader**，版本为 **0.5.0**。
+2. 把当前试用包里的安装脚本保存到手机。 [GitHub 预发行包](https://github.com/thr1345833940-bot/chatgpt-mobile-reader/releases)
+3. 在 Tampermonkey 控制台打开安装文件或选择「添加新脚本」。Firefox 若把文件显示为普通文本，在编辑器中粘贴整个文件，连同开头的 UserScript 元数据，然后保存。脚本名称应显示为 **ChatGPT Mobile Reader**。
 4. 如果已启用 ChatGPT Audio Controls & Read Aloud 或其他会接管原生朗读的脚本和扩展，在它们的控制面板暂时关闭音频接管。两套接管同时生效会竞争同一媒体。
-5. 在 Firefox 打开 `chatgpt.com` 并刷新现有对话页。已保存的普通对话和项目中的对话均按网页的对话 ID 识别。在已有回答的对话中，播放器默认出现在网页顶部标题下方。
+5. 在 Firefox 打开 `chatgpt.com` 并刷新现有对话页。已保存的普通对话和项目中的对话均按网页的对话 ID 识别。v0.6.0 的手机会话页默认显示正文和贴边悬浮球。
 
 升级时将新版完整脚本粘贴到原脚本条目中并保存，再刷新对话页。保留原有浏览器站点数据即可延续暂存和设置。
+
+## 沉浸阅读
+
+手指在正文上向上轻滑，页头和输入框一起显示。输入完毕后从正文向下轻滑可重新收起。编辑期间输入框保持可见。点悬浮球也能恢复网页控件并展开播放器。习惯常驻页头和输入框时，可在播放器展开区取消「沉浸阅读」。
 
 ## 悬浮球
 

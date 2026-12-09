@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Mobile Reader
 // @namespace    chatgpt-mobile-reader
-// @version      0.5.0
+// @version      0.6.0
 // @description  A mobile-first reader for ChatGPT with native audio, continuous playback, conversation navigation, and a reading inbox.
 // @description:zh-CN ChatGPT 原生朗读、连续播放、对话目录和阅读暂存
 // @description:zh-TW ChatGPT 原生朗讀、連續播放、對話目錄和閱讀暫存
@@ -2020,6 +2020,62 @@ SOFTWARE.
     }
   };
 
+  // src/chatgpt/chrome.ts
+  var HIDDEN_CONTROL = "data-cmr-hidden-control";
+  var READING_SCROLL = "data-cmr-reading-scroll";
+  var READER_HIDDEN = `[${HIDDEN_CONTROL}]`;
+  var ReadingChrome = class {
+    page = {};
+    hidden;
+    constructor() {
+      const style = document.createElement("style");
+      style.textContent = `
+      ${READER_HIDDEN} { display: none !important; }
+      [${READING_SCROLL}] { scroll-padding-block: 0 !important; }
+      [${READING_SCROLL}="positioned"] { inset-block: 0 !important; }
+    `;
+      document.head.append(style);
+    }
+    startsInThread(target) {
+      const { thread, header, composer } = this.page;
+      return target instanceof Element && Boolean(thread?.contains(target)) && !header?.contains(target) && !composer?.contains(target) && !target.closest('button, [role="button"], [role="menu"], [role="dialog"], input, textarea, [contenteditable="true"]');
+    }
+    update(page2, hide, anchor) {
+      this.page = page2;
+      const { header, composer, scroller } = page2;
+      const previous = this.hidden;
+      const next = hide && header && composer && scroller ? { header, composer, scroller } : void 0;
+      if (next?.header === previous?.header && next?.composer === previous?.composer && next?.scroller === previous?.scroller) {
+        return Boolean(next);
+      }
+      const before = scroller && scrollPosition(scroller);
+      const body = before && anchor?.();
+      const top = body?.getBoundingClientRect().top;
+      for (const part of ["header", "composer"]) {
+        if (previous?.[part] === next?.[part]) continue;
+        previous?.[part].removeAttribute(HIDDEN_CONTROL);
+        next?.[part].setAttribute(HIDDEN_CONTROL, "");
+      }
+      if (previous?.scroller !== next?.scroller) {
+        previous?.scroller.removeAttribute(READING_SCROLL);
+        if (next) {
+          const position = getComputedStyle(next.scroller).position;
+          next.scroller.setAttribute(READING_SCROLL, position === "absolute" || position === "fixed" ? "positioned" : "");
+        }
+      }
+      this.hidden = next;
+      if (before) {
+        const after = scrollPosition(before.element);
+        if (before.max - before.logical <= 2) scrollToLogical(after, after.max);
+        else if (before.logical <= 2) scrollToLogical(after, 0);
+        else if (body?.isConnected && top !== void 0) {
+          scrollToLogical(after, after.logical + body.getBoundingClientRect().top - top);
+        }
+      }
+      return Boolean(next);
+    }
+  };
+
   // src/chatgpt/site.ts
   var TURN = '[data-turn-key], [data-testid^="conversation-turn-"], [data-turn-id]';
   var USER = '[data-user-message-bubble], [data-message-author-role="user"]';
@@ -2049,6 +2105,7 @@ SOFTWARE.
   var GENERATING = '[data-testid="stop-button"], [data-testid="stop-generating-button"]';
   var HIDDEN = '[hidden], [inert], [aria-hidden="true"], [data-state="inactive"]';
   var EDITOR = '#prompt-textarea, textarea[data-testid="prompt-textarea"], [contenteditable][data-testid="prompt-textarea"]';
+  var THREAD_FOOTER = '#thread-bottom-container, [data-testid="thread-bottom-container"], .thread-bottom-container';
   var PAGE_HEADER = '#page-header, [data-testid="chat-header"], [data-testid="conversation-header"], main header, [role="banner"]';
   var OBSERVED_ATTRIBUTES = [
     "data-message-id",
@@ -2072,6 +2129,9 @@ SOFTWARE.
   }
   function isVisible(element2) {
     return !element2.closest(HIDDEN) && element2.getClientRects().length > 0 && getComputedStyle(element2).visibility !== "hidden";
+  }
+  function hiddenForReading(element2) {
+    return Boolean(element2.closest(READER_HIDDEN) && !element2.closest(HIDDEN));
   }
   function excerpt(root) {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -2365,16 +2425,27 @@ SOFTWARE.
       const documentScroller = document.scrollingElement;
       if (documentScroller instanceof HTMLElement) return scrollPosition(documentScroller);
     }
-    editor() {
-      return [...document.querySelectorAll(EDITOR)].filter(isVisible).at(-1);
+    editor(includeReadingHidden = false) {
+      return [...document.querySelectorAll(EDITOR)].filter((editor) => isVisible(editor) || includeReadingHidden && hiddenForReading(editor)).at(-1);
     }
-    composer() {
-      const editor = this.editor();
-      return editor?.closest('[data-testid="composer-background"], form') ?? editor;
+    pageChrome() {
+      const thread = this.root;
+      if (!thread) return {};
+      const scroller = this.scroller()?.element;
+      const editor = this.editor(true);
+      const footer = editor?.closest(THREAD_FOOTER) ?? editor?.closest("#thread-bottom") ?? editor?.closest("form") ?? editor?.closest('[data-testid="composer-background"]') ?? editor;
+      return {
+        header: this.header(thread, scroller),
+        composer: footer?.contains(thread) || scroller && footer?.contains(scroller) ? void 0 : footer,
+        scroller,
+        thread
+      };
     }
-    header() {
+    header(thread, scroller) {
       const top = window.visualViewport?.offsetTop ?? 0;
       return [...document.querySelectorAll(PAGE_HEADER)].find((header) => {
+        if (header.contains(thread) || scroller && header.contains(scroller)) return false;
+        if (hiddenForReading(header)) return true;
         if (header.closest(TURN) || !isVisible(header)) return false;
         const box = header.getBoundingClientRect();
         return box.top <= top + 32 && box.bottom > top && box.bottom < top + 140;
@@ -2634,6 +2705,7 @@ ${text2}` : text2;
     single: "Single response",
     continuous: "Continuous",
     debug: "Debug",
+    immersive: "Immersive reading",
     returnAudio: "Back to audio",
     resumeFollow: "Back to audio · Resume follow",
     mark: "Mark",
@@ -2775,6 +2847,7 @@ ${text2}` : text2;
     single: "単独再生",
     continuous: "連続再生",
     debug: "デバッグ",
+    immersive: "集中読書",
     returnAudio: "再生位置へ",
     resumeFollow: "再生位置へ戻り追従を再開",
     mark: "マーク",
@@ -2916,6 +2989,7 @@ ${text2}` : text2;
     single: "单条朗读",
     continuous: "连续朗读",
     debug: "调试",
+    immersive: "沉浸阅读",
     returnAudio: "回到朗读",
     resumeFollow: "回到朗读 · 恢复跟随",
     mark: "标记",
@@ -3057,6 +3131,7 @@ ${text2}` : text2;
     single: "單則朗讀",
     continuous: "連續朗讀",
     debug: "偵錯",
+    immersive: "沉浸閱讀",
     returnAudio: "回到朗讀",
     resumeFollow: "回到朗讀 · 恢復跟隨",
     mark: "標記",
@@ -3221,6 +3296,7 @@ ${text2}` : text2;
     fontScale: 100,
     sleepMinutes: 30,
     sleepMode: "immediate",
+    immersive: true,
     playerMode: "bar",
     ball: { side: "right", fraction: 0.4 }
   };
@@ -3288,6 +3364,7 @@ ${text2}` : text2;
         fontScale: FONT_SCALES.includes(fontScale) ? fontScale : defaults.fontScale,
         sleepMinutes: typeof sleepMinutes === "number" && validSleepMinutes(sleepMinutes) ? sleepMinutes : defaults.sleepMinutes,
         sleepMode: value?.sleepMode === "finish" ? "finish" : defaults.sleepMode,
+        immersive: value?.immersive !== false,
         playerMode: value?.playerMode === "ball" ? "ball" : defaults.playerMode,
         ball: {
           side: ball?.side === "left" ? "left" : defaults.ball.side,
@@ -3489,8 +3566,9 @@ small, .scope, .meta, .status, .time, .empty { color: var(--muted); }
 .secondary { margin-top: var(--control-gap); }
 .status { margin: 4px 0; font-size: calc(12px * var(--font-scale)); overflow-wrap: anywhere; }
 .status:empty { display: none; }
-.setting-debug { margin-inline-start: auto; display: inline-flex; align-items: center; min-height: var(--control-size); gap: calc(4px * var(--density)); color: var(--muted); font-size: calc(12px * var(--font-scale)); }
-.setting-debug input { accent-color: var(--accent); }
+.setting-reading, .setting-debug { display: inline-flex; align-items: center; min-height: var(--control-size); gap: calc(4px * var(--density)); color: var(--muted); font-size: calc(12px * var(--font-scale)); }
+.setting-debug { margin-inline-start: auto; }
+.setting-reading input, .setting-debug input { accent-color: var(--accent); }
 .selection, .toast {
   width: max-content;
   max-width: min(calc(var(--vw) - 18px), 34rem);
@@ -3745,7 +3823,7 @@ textarea {
     ballBounds = { x: 0, width: 0, top: 0, travel: 0 };
     playerFocus;
     measure = new ResizeObserver(() => this.layout());
-    constructor(actions, locale) {
+    constructor(actions, locale, touch) {
       this.actions = actions;
       this.locale = locale;
       this.t = translator(locale);
@@ -3914,6 +3992,12 @@ textarea {
       fontOption.append(element("span", "font-label"), font);
       options.append(rate, mode, follow, languageOption, fontOption);
       const secondary = this.read(".secondary");
+      const reading = element("label", "setting-reading");
+      reading.hidden = !touch;
+      const immersive = element("input", "immersive");
+      immersive.type = "checkbox";
+      immersive.addEventListener("change", () => this.actions.immersive(immersive.checked));
+      reading.append(immersive, element("span", "immersive-label"));
       const debug = document.createElement("label");
       debug.className = "setting-debug";
       const check = document.createElement("input");
@@ -3926,6 +4010,7 @@ textarea {
         button("", this.actions.mark, "mark"),
         button("", this.actions.download, "download"),
         button(this.t("retry"), this.actions.retry, "retry"),
+        reading,
         debug
       );
       this.expanded.append(this.makeSleepControls());
@@ -4097,6 +4182,7 @@ textarea {
         ".save-selection": "saveSelection",
         ".language-label": "language",
         ".font-label": "fontScale",
+        ".immersive-label": "immersive",
         ".timer-label": "sleepTimer",
         ".timer-minutes-label": "timerMinutes",
         ".timer-mode-label": "timerMode",
@@ -4159,11 +4245,13 @@ textarea {
       const viewportBottom = y + height;
       const header = chrome.header?.getBoundingClientRect();
       const composer = chrome.composer?.getBoundingClientRect();
-      const top = Math.max(y + 6, (header?.height ? header.bottom : y + 52) + 6);
+      const top = Math.max(y + 6, (header?.height ? header.bottom : y + (chrome.immersive ? 0 : 52)) + 6);
       const bottom = Math.min(viewportBottom, composer && composer.bottom > y ? composer.top : viewportBottom) - 8;
       const visible = Boolean(this.view?.id) && bottom - top >= BALL_SIZE + 4 && !(width < 760 && this.isComposing);
-      this.bar.hidden = !visible || this.view?.settings.playerMode === "ball";
-      this.ball.hidden = !visible || this.view?.settings.playerMode !== "ball";
+      const floating = chrome.immersive || this.view?.settings.playerMode === "ball";
+      const focusBall = visible && floating && this.bar.contains(this.root.activeElement);
+      this.bar.hidden = !visible || floating;
+      this.ball.hidden = !visible || !floating;
       this.ballBounds = { x, width, top, travel: Math.max(0, bottom - top - BALL_SIZE) };
       this.positionBall(this.ballDrag?.position ?? this.view?.settings.ball);
       this.host.style.setProperty("--vw", `${width}px`);
@@ -4174,6 +4262,7 @@ textarea {
       this.host.style.setProperty("--player-top", `${top}px`);
       this.host.style.setProperty("--player-bottom", `${bottom}px`);
       this.host.style.setProperty("--hint-bottom", `${Math.min(innerHeight - y - 55, Math.max(8, innerHeight - bottom))}px`);
+      if (focusBall) this.ball.focus({ preventScroll: true });
       const pageMode = document.documentElement.dataset.theme ?? document.body?.dataset.theme;
       const classes = document.documentElement.classList;
       this.host.toggleAttribute("data-dark", pageMode === "dark" || classes.contains("dark") || pageMode !== "light" && !classes.contains("light") && matchMedia("(prefers-color-scheme: dark)").matches);
@@ -4248,6 +4337,7 @@ textarea {
       this.read(".rate").value = String(view.settings.rate);
       this.read(".follow").value = view.settings.follow;
       this.read(".language").value = view.settings.language;
+      this.read(".immersive").checked = view.settings.immersive;
       this.read(".debug").checked = view.settings.debug;
       const mode = this.read(".mode");
       mode.setAttribute("aria-pressed", String(view.settings.continuous));
@@ -4518,6 +4608,7 @@ textarea {
   };
 
   // src/main.ts
+  var CONTROLS_SWIPE_DISTANCE = 20;
   var FAULT = {
     startup: "faultStartup",
     interrupted: "faultInterrupted",
@@ -4571,6 +4662,9 @@ textarea {
       }
     });
     ui;
+    readingChrome;
+    touch = navigator.maxTouchPoints > 0 || matchMedia("(any-pointer: coarse)").matches;
+    controlsRevealed = false;
     snapshot = this.engine.snapshot;
     pendingHistory = /* @__PURE__ */ new Map();
     items = [];
@@ -4592,6 +4686,7 @@ textarea {
       else document.addEventListener("DOMContentLoaded", () => this.mount(), { once: true });
     }
     mount() {
+      this.readingChrome = new ReadingChrome();
       this.ui = new MobileUI({
         toggle: () => this.toggle(),
         move: (delta) => this.moveTrack(delta),
@@ -4612,7 +4707,14 @@ textarea {
         debug: (debug) => this.updateSettings({ debug }),
         language: (language) => this.updateSettings({ language }),
         fontScale: (fontScale) => this.updateSettings({ fontScale }),
-        playerMode: (playerMode) => this.updateSettings({ playerMode }),
+        immersive: (immersive) => {
+          this.updateSettings({ immersive });
+          this.showPageControls(!immersive);
+        },
+        playerMode: (playerMode) => {
+          if (playerMode === "bar") this.showPageControls(true);
+          this.updateSettings({ playerMode });
+        },
         moveBall: (ball) => this.updateSettings({ ball }),
         startSleep: (minutes, mode) => this.startSleep(minutes, mode),
         cancelSleep: () => this.cancelSleep(),
@@ -4644,10 +4746,11 @@ textarea {
         remove: (ids) => this.remove(ids),
         copy: (items) => void this.copy(items),
         fill: (items) => {
+          this.showPageControls(true);
           if (this.adapter.fillDraft(combineQuestions(items, this.t))) this.ui?.message(this.t("draftFilled"));
           else this.ui?.message(this.t("draftMissing"));
         }
-      }, this.locale);
+      }, this.locale, this.touch);
       this.adapter.watch(() => this.routeChanged(), () => this.refresh());
       this.reloadItems();
       this.queue.rate(this.settings.rate);
@@ -4677,16 +4780,29 @@ textarea {
       document.addEventListener("wheel", suspend, { capture: true, passive: true });
       let start;
       document.addEventListener("touchstart", (event) => {
-        const touch = event.touches[0];
-        start = touch ? { x: touch.clientX, y: touch.clientY } : void 0;
+        const touch = event.touches.length === 1 ? event.touches[0] : void 0;
+        const controls = this.touch && this.settings.immersive && this.readingChrome?.startsInThread(event.target) && !this.ui?.hasPanel && (window.getSelection()?.isCollapsed ?? true);
+        start = touch && !this.ui?.owns(event) ? { id: touch.identifier, x: touch.clientX, y: touch.clientY, controls: Boolean(controls), suspended: false } : void 0;
       }, { passive: true });
       document.addEventListener("touchmove", (event) => {
         const touch = event.touches[0];
-        if (start && touch && Math.hypot(touch.clientY - start.y, touch.clientX - start.x) > 12) {
-          start = void 0;
+        if (!start || event.touches.length !== 1 || touch.identifier !== start.id) return;
+        const x = touch.clientX - start.x;
+        const y = touch.clientY - start.y;
+        if (!start.suspended && Math.hypot(x, y) > 12) {
+          start.suspended = true;
           suspend(event);
         }
+        if (start.controls && Math.abs(y) >= CONTROLS_SWIPE_DISTANCE && Math.abs(y) > Math.abs(x) * 1.4 && !this.ui?.hasPanel && !this.ui?.isComposing && (window.getSelection()?.isCollapsed ?? true)) {
+          start = void 0;
+          this.showPageControls(y < 0);
+        }
       }, { passive: true });
+      const endTouch = () => {
+        start = void 0;
+      };
+      document.addEventListener("touchend", endTouch, { passive: true });
+      document.addEventListener("touchcancel", endTouch, { passive: true });
       document.addEventListener("keydown", (event) => {
         if (/^(PageUp|PageDown|Home|End|ArrowUp|ArrowDown)$/.test(event.key) && !(event.target instanceof Element && event.target.closest('textarea,input,[contenteditable="true"]'))) suspend(event);
       });
@@ -4718,6 +4834,8 @@ textarea {
       if (id === this.adapter.id) this.refresh();
     }
     routeChanged() {
+      this.controlsRevealed = false;
+      this.readingChrome?.update({}, false);
       this.savePosition(this.snapshot, true);
       this.queue.reset();
       this.index.reset();
@@ -4744,11 +4862,25 @@ textarea {
         const page2 = this.adapter.snapshot();
         this.index.update(page2.turns, page2.busy, page2.newest);
         this.queue.refresh();
-        this.ui?.layout({ composer: this.adapter.composer(), header: this.adapter.header() });
+        this.layoutPageControls();
         this.render();
       } finally {
         this.syncing = false;
       }
+    }
+    showPageControls(show) {
+      this.controlsRevealed = show;
+      this.layoutPageControls();
+      this.render();
+    }
+    layoutPageControls() {
+      const page2 = this.adapter.pageChrome();
+      const hide = this.touch && this.settings.immersive && this.index.rows.length > 0 && !this.controlsRevealed && !page2.composer?.contains(document.activeElement);
+      const immersive = this.readingChrome?.update(page2, hide, () => {
+        const id = this.adapter.browsing();
+        return id ? this.adapter.body(id) : void 0;
+      });
+      this.ui?.layout({ header: page2.header, composer: page2.composer, immersive });
     }
     changed(value) {
       if (this.observeSleep(value)) value = this.engine.snapshot;

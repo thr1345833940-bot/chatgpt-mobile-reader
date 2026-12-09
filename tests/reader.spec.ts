@@ -36,10 +36,30 @@ const permissionsFixture = `
   };
 `;
 
-async function open(page: Page, query = '', id = 'alpha', before = ''): Promise<void> {
+async function load(page: Page, query: string, id: string, before = ''): Promise<void> {
   await page.addInitScript({ content: '(function(){' + permissionsFixture + before + '\n' + script + '\n})()' });
   await page.goto('/c/' + id + (query ? '?' + query : ''));
+}
+
+async function open(page: Page, query = '', id = 'alpha', before = ''): Promise<void> {
+  await load(page, query, id, `
+    const settingsKey = 'chatgpt-mobile-reader:v1:settings';
+    if (!localStorage.getItem(settingsKey)) localStorage.setItem(settingsKey, JSON.stringify({ immersive: false }));
+  ` + before);
   await expect(page.locator('.toc-button')).toBeVisible();
+}
+
+async function swipeBody(page: Page, y: number, x = 0, twoFingers = false): Promise<void> {
+  await page.locator('.thread-scroll-container').evaluate((target, { x, y, twoFingers }) => {
+    const touch = (identifier: number, dx = 0, dy = 0) =>
+      new Touch({ identifier, target, clientX: 70 + dx, clientY: 195 + dy });
+    const send = (type: string, touches: Touch[]) =>
+      target.dispatchEvent(new TouchEvent(type, { bubbles: true, touches }));
+    const second = twoFingers ? [touch(1, 40)] : [];
+    send('touchstart', [touch(0), ...second]);
+    send('touchmove', [touch(0, x, y), ...second]);
+    send('touchend', []);
+  }, { y, x, twoFingers });
 }
 
 async function chapter(page: Page, number: number): Promise<void> {
@@ -289,6 +309,82 @@ test('supports narrow and landscape layouts, dark mode, composer focus and brows
   await expect(page.locator('.sheet')).toBeVisible();
   const bounds = await page.locator('.sheet').boundingBox();
   expect(bounds?.height).toBeLessThanOrEqual(360);
+});
+
+for (const stacked of [false, true]) {
+  test(`an upward swipe reveals the page controls in a ${stacked ? 'stacked' : 'positioned'} thread`, async ({ page }) => {
+    await load(page, stacked ? 'turns=9&reverse=1&stacked=1' : 'turns=9', 'alpha');
+    const header = page.locator('main header');
+    const editor = page.locator('#prompt-textarea');
+    const footer = stacked ? page.locator('#thread-bottom-container') : editor;
+    const scroller = page.locator('.thread-scroll-container');
+    await expect(header).toBeHidden();
+    await expect(footer).toBeHidden();
+    await expect(page.locator('.ball')).toBeVisible();
+    const readingHeight = await scroller.evaluate(node => node.clientHeight);
+    expect(readingHeight).toBe(await page.evaluate(() => innerHeight));
+
+    await page.evaluate(() => window.fixture.scroll(0.5));
+    const anchor = page.locator('[data-chatgpt-search-message-ids="alpha-a5"]');
+    const anchorTop = (await anchor.boundingBox())!.y;
+    await swipeBody(page, -8);
+    await swipeBody(page, -10, 60);
+    await swipeBody(page, -50, 0, true);
+    await expect(header).toBeHidden();
+    await swipeBody(page, -28);
+    await expect(header).toBeVisible();
+    await expect(footer).toBeVisible();
+    await expect(page.locator('.bar')).toBeVisible();
+    expect(await scroller.evaluate(node => node.clientHeight)).toBeLessThan(readingHeight - 80);
+    expect(Math.abs((await anchor.boundingBox())!.y - anchorTop)).toBeLessThan(3);
+
+    await editor.fill('保留这个草稿');
+    await expect(editor).toBeFocused();
+    await expect(page.locator('.bar')).toBeHidden();
+    await swipeBody(page, 28);
+    await expect(editor).toBeVisible();
+    await editor.blur();
+    await swipeBody(page, 28);
+    await expect(header).toBeHidden();
+    await expect(footer).toBeHidden();
+    await expect(page.locator('.ball')).toBeVisible();
+    await page.locator('.ball').tap();
+    await expect(editor).toBeVisible();
+    await expect(editor).toHaveValue('保留这个草稿');
+    expect(await page.evaluate(() => window.fixture.stats.submitted)).toBe(0);
+    await page.evaluate(() => window.fixture.navigate('beta'));
+    await expect(header).toBeHidden();
+    await page.evaluate(() => history.pushState({}, '', '/'));
+    await expect(header).toBeVisible();
+    await expect(editor).toBeVisible();
+  });
+}
+
+test('immersive reading preserves continuous playback and can be turned off', async ({ page }) => {
+  await load(page, 'turns=4&seconds=24', 'alpha');
+  await page.locator('.ball').tap();
+  await expand(page);
+  await page.locator('.mode').click();
+  await chapter(page, 2);
+  await active(page, 'alpha-a2');
+  await swipeBody(page, 28);
+  await expect(page.locator('main header')).toBeHidden();
+  await expect(page.locator('.ball')).toHaveAttribute('data-state', 'active');
+  await page.evaluate(() => window.fixture.finish());
+  await expect.poll(() => page.evaluate(() => window.fixture.stats.plays.at(-1))).toBe('alpha-a3');
+  expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a2', 'alpha-a3']);
+  expect(await page.evaluate(() => window.fixture.stats.overlap)).toBe(0);
+  await expect(page.locator('main header')).toBeHidden();
+
+  await page.locator('.ball').tap();
+  await active(page, 'alpha-a3');
+  await expand(page);
+  await page.getByLabel('沉浸阅读', { exact: true }).uncheck();
+  await page.reload();
+  await expect(page.locator('main header')).toBeVisible();
+  await expect(page.locator('.bar')).toBeVisible();
+  await swipeBody(page, 28);
+  await expect(page.locator('main header')).toBeVisible();
 });
 
 

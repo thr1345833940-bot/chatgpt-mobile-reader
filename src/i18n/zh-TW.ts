@@ -26,6 +26,7 @@ export const traditional = {
   single: "單則朗讀",
   continuous: "連續朗讀",
   debug: "偵錯",
+  immersive: "沉浸閱讀",
   returnAudio: "回到朗讀",
   resumeFollow: "回到朗讀 · 恢復跟隨",
   mark: "標記",

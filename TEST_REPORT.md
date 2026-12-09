@@ -10,6 +10,15 @@
 - 产品截图来自 390 × 760 的 Firefox 触屏视口，覆盖顶部播放器、贴边悬浮球和深色目录。
 - 产物为 `dist/chatgpt-mobile-reader.user.js`。已检查构建、JavaScript 语法、安装元数据、版权声明及重建的一致性。
 
+## v0.6.0 沉浸阅读回归
+
+2026-12-09（东京）。Debian 13 x86-64、Node.js 24.22.3、pnpm 11.25.0、Playwright 1.62.1、Firefox 153.0 和 Chromium Headless Shell 151.0.7922.34。Firefox 使用临时 PulseAudio 空输出设备。本地夹具模拟普通会话和项目会话。
+
+- `pnpm check` 通过。16 项单测和 82 项浏览器用例通过，Firefox 和 Chromium 各 41 项。
+- 新增用例覆盖两种正文布局，验证原生控件默认收起、正文占满视口、双向轻滑、草稿和阅读位置保留、路由切换、偏好保存及沉浸时连续接播。短距离移动、横向滑动和双指触摸不会唤出控件。
+- 另在 Chromium 的 Pixel 7 视口用浏览器触屏输入验证项目会话。长对话中间轻滑时控件能收放且正文随手指滚动。在末尾向上轻滑能唤出输入框并留在末尾。仅鼠标的 Chromium 视口仍显示常规布局。
+- 构建的安装脚本通过 `node --check dist/chatgpt-mobile-reader.user.js`。Android Firefox、系统键盘和真实登录会话的手势待真机验收。
+
 ## 覆盖
 
 | 范围 | 已验证 |

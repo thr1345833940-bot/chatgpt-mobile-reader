@@ -21,6 +21,7 @@ export interface Settings {
   fontScale: typeof FONT_SCALES[number];
   sleepMinutes: number;
   sleepMode: SleepMode;
+  immersive: boolean;
   playerMode: 'bar' | 'ball';
   ball: BallPosition;
 }
@@ -47,7 +48,7 @@ export interface InboxItem {
 const defaults: Settings = {
   continuous: false, follow: 'answer', rate: 1, debug: false, language: 'auto',
   fontScale: 100, sleepMinutes: 30, sleepMode: 'immediate',
-  playerMode: 'bar', ball: { side: 'right', fraction: 0.4 },
+  immersive: true, playerMode: 'bar', ball: { side: 'right', fraction: 0.4 },
 };
 
 function nonnegative(value: unknown): value is number {
@@ -112,6 +113,7 @@ export class StorageAdapter {
       fontScale: FONT_SCALES.includes(fontScale) ? fontScale : defaults.fontScale,
       sleepMinutes: typeof sleepMinutes === 'number' && validSleepMinutes(sleepMinutes) ? sleepMinutes : defaults.sleepMinutes,
       sleepMode: value?.sleepMode === 'finish' ? 'finish' : defaults.sleepMode,
+      immersive: value?.immersive !== false,
       playerMode: value?.playerMode === 'ball' ? 'ball' : defaults.playerMode,
       ball: {
         side: ball?.side === 'left' ? 'left' : defaults.ball.side,

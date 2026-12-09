@@ -26,6 +26,7 @@ export const japanese = {
   single: "単独再生",
   continuous: "連続再生",
   debug: "デバッグ",
+  immersive: "集中読書",
   returnAudio: "再生位置へ",
   resumeFollow: "再生位置へ戻り追従を再開",
   mark: "マーク",

@@ -26,6 +26,7 @@ export const english = {
   single: "Single response",
   continuous: "Continuous",
   debug: "Debug",
+  immersive: "Immersive reading",
   returnAudio: "Back to audio",
   resumeFollow: "Back to audio · Resume follow",
   mark: "Mark",
