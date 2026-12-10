@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Mobile Reader
 // @namespace    chatgpt-mobile-reader
-// @version      0.6.0
+// @version      0.6.1
 // @description  A mobile-first reader for ChatGPT with native audio, continuous playback, conversation navigation, and a reading inbox.
 // @description:zh-CN ChatGPT 原生朗读、连续播放、对话目录和阅读暂存
 // @description:zh-TW ChatGPT 原生朗讀、連續播放、對話目錄和閱讀暫存
@@ -2104,7 +2104,7 @@ SOFTWARE.
   var MORE = 'button[data-testid="more-turn-action-button"],button[data-testid="turn-actions-menu"],button[aria-haspopup="menu"]';
   var GENERATING = '[data-testid="stop-button"], [data-testid="stop-generating-button"]';
   var HIDDEN = '[hidden], [inert], [aria-hidden="true"], [data-state="inactive"]';
-  var EDITOR = '#prompt-textarea, textarea[data-testid="prompt-textarea"], [contenteditable][data-testid="prompt-textarea"]';
+  var EDITOR = '#prompt-textarea, textarea[data-testid="prompt-textarea"], [contenteditable][data-testid="prompt-textarea"], [contenteditable="true"][role="textbox"]';
   var THREAD_FOOTER = '#thread-bottom-container, [data-testid="thread-bottom-container"], .thread-bottom-container';
   var PAGE_HEADER = '#page-header, [data-testid="chat-header"], [data-testid="conversation-header"], main header, [role="banner"]';
   var OBSERVED_ATTRIBUTES = [
@@ -2426,14 +2426,27 @@ SOFTWARE.
       if (documentScroller instanceof HTMLElement) return scrollPosition(documentScroller);
     }
     editor(includeReadingHidden = false) {
-      return [...document.querySelectorAll(EDITOR)].filter((editor) => isVisible(editor) || includeReadingHidden && hiddenForReading(editor)).at(-1);
+      return [...document.querySelectorAll(EDITOR)].filter((editor) => (!this.root || this.root.contains(editor) || this.root.closest("main")?.contains(editor)) && (isVisible(editor) || includeReadingHidden && hiddenForReading(editor))).at(-1);
+    }
+    composer(editor, thread) {
+      const footer = editor.closest(THREAD_FOOTER);
+      if (footer) return footer;
+      if (thread.contains(editor)) {
+        let overlay;
+        for (let node = editor.parentElement; node && node !== thread; node = node.parentElement) {
+          if (!thread.contains(node)) break;
+          if (/^(absolute|fixed)$/.test(getComputedStyle(node).position)) overlay = node;
+        }
+        if (overlay) return overlay;
+      }
+      return editor.closest('#thread-bottom, form, [data-testid="composer-background"]') ?? editor;
     }
     pageChrome() {
       const thread = this.root;
       if (!thread) return {};
       const scroller = this.scroller()?.element;
       const editor = this.editor(true);
-      const footer = editor?.closest(THREAD_FOOTER) ?? editor?.closest("#thread-bottom") ?? editor?.closest("form") ?? editor?.closest('[data-testid="composer-background"]') ?? editor;
+      const footer = editor && this.composer(editor, thread);
       return {
         header: this.header(thread, scroller),
         composer: footer?.contains(thread) || scroller && footer?.contains(scroller) ? void 0 : footer,
@@ -4875,7 +4888,9 @@ textarea {
     }
     layoutPageControls() {
       const page2 = this.adapter.pageChrome();
-      const hide = this.touch && this.settings.immersive && this.index.rows.length > 0 && !this.controlsRevealed && !page2.composer?.contains(document.activeElement);
+      const viewport = window.visualViewport;
+      const keyboardOpen = Boolean(viewport && innerHeight - viewport.height > Math.max(120, innerHeight * 0.2));
+      const hide = this.touch && this.settings.immersive && this.index.rows.length > 0 && !this.controlsRevealed && !(keyboardOpen && page2.composer?.contains(document.activeElement));
       const immersive = this.readingChrome?.update(page2, hide, () => {
         const id = this.adapter.browsing();
         return id ? this.adapter.body(id) : void 0;

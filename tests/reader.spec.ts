@@ -360,6 +360,30 @@ for (const stacked of [false, true]) {
   });
 }
 
+test('immersive reading hides the current ProseMirror composer overlay, including an initially focused editor', async ({ page }) => {
+  await load(page, 'turns=9&overlay-composer=1', 'alpha', `
+    document.addEventListener('DOMContentLoaded', () => document.querySelector('[role="textbox"]')?.focus());
+  `);
+  const header = page.locator('main header');
+  const overlay = page.locator('.composer-overlay');
+  const editor = page.getByRole('textbox', { name: '询问 ChatGPT' });
+  await expect(header).toBeHidden();
+  await expect(overlay).toBeHidden();
+  await expect(page.locator('.ball')).toBeVisible();
+  await swipeBody(page, -28);
+  await expect(header).toBeVisible();
+  await expect(overlay).toBeVisible();
+  await editor.fill('保留草稿');
+  await editor.blur();
+  await swipeBody(page, 28);
+  await expect(header).toBeHidden();
+  await expect(overlay).toBeHidden();
+  await page.locator('.ball').tap();
+  await expect(overlay).toBeVisible();
+  await expect(editor).toHaveText('保留草稿');
+  expect(await page.evaluate(() => window.fixture.stats.submitted)).toBe(0);
+});
+
 test('immersive reading preserves continuous playback and can be turned off', async ({ page }) => {
   await load(page, 'turns=4&seconds=24', 'alpha');
   await page.locator('.ball').tap();

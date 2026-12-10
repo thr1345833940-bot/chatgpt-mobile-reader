@@ -281,8 +281,10 @@ class MobileReader {
 
   private layoutPageControls(): void {
     const page = this.adapter.pageChrome();
+    const viewport = window.visualViewport;
+    const keyboardOpen = Boolean(viewport && innerHeight - viewport.height > Math.max(120, innerHeight * 0.2));
     const hide = this.touch && this.settings.immersive && this.index.rows.length > 0 && !this.controlsRevealed
-      && !page.composer?.contains(document.activeElement);
+      && !(keyboardOpen && page.composer?.contains(document.activeElement));
     const immersive = this.readingChrome?.update(page, hide, () => {
       const id = this.adapter.browsing();
       return id ? this.adapter.body(id) : undefined;

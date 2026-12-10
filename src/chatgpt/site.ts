@@ -21,7 +21,7 @@ const NATIVE_STOP = [
 const MORE = 'button[data-testid="more-turn-action-button"],button[data-testid="turn-actions-menu"],button[aria-haspopup="menu"]';
 const GENERATING = '[data-testid="stop-button"], [data-testid="stop-generating-button"]';
 const HIDDEN = '[hidden], [inert], [aria-hidden="true"], [data-state="inactive"]';
-const EDITOR = '#prompt-textarea, textarea[data-testid="prompt-textarea"], [contenteditable][data-testid="prompt-textarea"]';
+const EDITOR = '#prompt-textarea, textarea[data-testid="prompt-textarea"], [contenteditable][data-testid="prompt-textarea"], [contenteditable="true"][role="textbox"]';
 const THREAD_FOOTER = '#thread-bottom-container, [data-testid="thread-bottom-container"], .thread-bottom-container';
 const PAGE_HEADER = '#page-header, [data-testid="chat-header"], [data-testid="conversation-header"], main header, [role="banner"]';
 const OBSERVED_ATTRIBUTES = [
@@ -366,7 +366,25 @@ export class ChatGPTAdapter {
 
   private editor(includeReadingHidden = false): HTMLElement | undefined {
     return [...document.querySelectorAll<HTMLElement>(EDITOR)]
-      .filter(editor => isVisible(editor) || (includeReadingHidden && hiddenForReading(editor))).at(-1);
+      .filter(editor => (!this.root || this.root.contains(editor) || this.root.closest('main')?.contains(editor))
+        && (isVisible(editor) || (includeReadingHidden && hiddenForReading(editor)))).at(-1);
+  }
+
+  private composer(editor: HTMLElement, thread: HTMLElement): HTMLElement {
+    const footer = editor.closest<HTMLElement>(THREAD_FOOTER);
+    if (footer) return footer;
+    // The current site mounts its ProseMirror editor in an absolutely positioned
+    // overlay inside the scroll container. Hiding only the form leaves that
+    // overlay (and its bottom spacer) covering the conversation.
+    if (thread.contains(editor)) {
+      let overlay: HTMLElement | undefined;
+      for (let node = editor.parentElement; node && node !== thread; node = node.parentElement) {
+        if (!thread.contains(node)) break;
+        if (/^(absolute|fixed)$/.test(getComputedStyle(node).position)) overlay = node;
+      }
+      if (overlay) return overlay;
+    }
+    return editor.closest<HTMLElement>('#thread-bottom, form, [data-testid="composer-background"]') ?? editor;
   }
 
   pageChrome(): PageChrome {
@@ -374,10 +392,7 @@ export class ChatGPTAdapter {
     if (!thread) return {};
     const scroller = this.scroller()?.element;
     const editor = this.editor(true);
-    const footer = editor?.closest<HTMLElement>(THREAD_FOOTER)
-      ?? editor?.closest<HTMLElement>('#thread-bottom')
-      ?? editor?.closest<HTMLElement>('form')
-      ?? editor?.closest<HTMLElement>('[data-testid="composer-background"]') ?? editor;
+    const footer = editor && this.composer(editor, thread);
     return {
       header: this.header(thread, scroller),
       composer: footer?.contains(thread) || (scroller && footer?.contains(scroller)) ? undefined : footer,

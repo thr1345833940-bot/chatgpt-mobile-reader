@@ -19,6 +19,15 @@
 - 另在 Chromium 的 Pixel 7 视口用浏览器触屏输入验证项目会话。长对话中间轻滑时控件能收放且正文随手指滚动。在末尾向上轻滑能唤出输入框并留在末尾。仅鼠标的 Chromium 视口仍显示常规布局。
 - 构建的安装脚本通过 `node --check dist/chatgpt-mobile-reader.user.js`。Android Firefox、系统键盘和真实登录会话的手势待真机验收。
 
+## v0.6.1 试用反馈与修复回归
+
+2026-12-11（东京）。用户的 Android Firefox 截图显示 v0.6.0 已勾选「沉浸阅读」，收起播放器后仍显示 ChatGPT 页头和输入框，判定该项真机验收失败。在已登录的 ChatGPT 桌面项目会话以只读方式核对 DOM，编辑器是无 `#prompt-textarea` ID 的 ProseMirror `role="textbox"`，输入区位于正文滚动容器内部的绝对定位底部悬浮层。桌面页面还会在未显示键盘时让编辑器保持焦点。
+
+- Debian 13 x86-64、Node.js 24.22.3、pnpm 11.25.0、Playwright 1.62.1、Firefox 153.0 和 Chromium Headless Shell 151.0.7922.34。Firefox 使用临时 PulseAudio 空输出设备。
+- 新增同形态夹具：无 ID 的 ProseMirror 编辑器、滚动容器内的底部悬浮层和初始聚焦；验证默认同时隐藏页头和整块输入区、上滑唤出、下滑收起、草稿保留及悬浮球唤出。
+- `pnpm check` 通过：16 项单测、84 项浏览器用例（Firefox/Chromium 各 42 项）。构建产物通过 `node --check dist/chatgpt-mobile-reader.user.js`。
+- 这些是桌面触屏模拟和桌面登录页面 DOM 观察；v0.6.1 的 Android Firefox 实际效果与系统键盘仍待真机复测。历史回答自然完播的真机接播仍待验证。
+
 ## 覆盖
 
 | 范围 | 已验证 |

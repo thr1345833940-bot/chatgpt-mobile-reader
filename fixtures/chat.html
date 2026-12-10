@@ -21,6 +21,9 @@
   .stacked .thread-scroll-container { position:relative; inset:auto; flex:1; min-height:0; }
   .stacked #thread-bottom-container { padding:8px 12px; }
   .stacked .draft { position:static; }
+  .composer-overlay { position:absolute; inset:auto 0 0; z-index:2; padding:8px 12px 18px; background:Canvas; }
+  .composer-overlay .draft { position:static; }
+  .prosemirror { min-height:54px; padding:8px; border-radius:14px; border:1px solid #95a79f; }
 </style>
 <main>
   <header>ChatGPT 测试对话</header>
@@ -45,6 +48,15 @@
   const seconds = Number(params.get('seconds') || 14);
   const articleHeight = 345;
   const draft = document.querySelector('form');
+  const overlayComposer = params.has('overlay-composer');
+  if (overlayComposer) {
+    const editor = document.createElement('div');
+    editor.className = 'ProseMirror prosemirror';
+    editor.contentEditable = 'true';
+    editor.setAttribute('role', 'textbox');
+    editor.setAttribute('aria-label', '询问 ChatGPT');
+    draft.querySelector('#prompt-textarea').replaceWith(editor);
+  }
   let footer = draft;
   if (params.has('stacked')) {
     document.documentElement.classList.add('stacked');
@@ -242,7 +254,16 @@
     feed.className = 'feed' + (virtual ? ' virtual' : '');
     if (virtual) feed.style.height = loaded * articleHeight + 'px';
     scroller.append(feed);
-    footer.before(scroller);
+    if (overlayComposer) {
+      document.querySelector('main').append(scroller);
+      const overlay = document.createElement('div');
+      overlay.className = 'composer-overlay';
+      const column = document.createElement('div');
+      column.className = 'thread-composer-column';
+      overlay.append(column);
+      column.append(draft);
+      scroller.append(overlay);
+    } else footer.before(scroller);
     if (!reverse && virtual) scroller.scrollTop = scroller.scrollHeight;
     if (generating >= 0) {
       const stop = document.createElement('button');
