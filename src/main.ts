@@ -14,7 +14,6 @@ import { resolveLocale, translator, type MessageKey } from './i18n/index.ts';
 import { MobileUI } from './ui/mobile.ts';
 
 interface SavedSelection { id: string; quote: Quote; fraction?: number; truncated: boolean }
-const CONTROLS_SWIPE_DISTANCE = 20;
 const FAULT = {
   startup: 'faultStartup',
   interrupted: 'faultInterrupted',
@@ -90,6 +89,8 @@ class MobileReader {
   private mediaPhase?: Playback['phase'];
   private fullscreenRequest = 0;
   private ownsFullscreen = false;
+  private fullscreenWanted = false;
+  private fullscreenRestore = false;
 
   constructor() {
     this.capture.install();
@@ -117,6 +118,7 @@ class MobileReader {
       language: language => this.updateSettings({ language }),
       fontScale: fontScale => this.updateSettings({ fontScale }),
       immersive: immersive => {
+        this.ui?.closeFloating();
         this.updateSettings({ immersive });
         this.showPageControls(!immersive);
         void this.setFullscreen(immersive);
@@ -130,8 +132,16 @@ class MobileReader {
           void this.setFullscreen(true);
         }
       },
+      ballOpen: () => {
+        if (this.fullscreenWanted && this.fullscreenRestore && !document.fullscreenElement) void this.setFullscreen(true);
+      },
+      ask: () => {
+        if (this.controlsRevealed) this.adapter.blurComposer();
+        this.showPageControls(!this.controlsRevealed);
+        if (this.controlsRevealed) this.adapter.focusComposer();
+      },
+      viewportReleased: () => this.refresh(),
       playerMode: playerMode => {
-        if (playerMode === 'bar') this.showPageControls(true);
         this.updateSettings({ playerMode });
       },
       moveBall: ball => this.updateSettings({ ball }),
@@ -194,13 +204,11 @@ class MobileReader {
       this.render();
     };
     document.addEventListener('wheel', suspend, { capture: true, passive: true });
-    let start: { id: number; x: number; y: number; controls: boolean; suspended: boolean } | undefined;
+    let start: { id: number; x: number; y: number; suspended: boolean } | undefined;
     document.addEventListener('touchstart', event => {
       const touch = event.touches.length === 1 ? event.touches[0] : undefined;
-      const controls = this.touch && this.settings.immersive && this.readingChrome?.startsInThread(event.target)
-        && !this.ui?.hasPanel && (window.getSelection()?.isCollapsed ?? true);
       start = touch && !this.ui?.owns(event)
-        ? { id: touch.identifier, x: touch.clientX, y: touch.clientY, controls: Boolean(controls), suspended: false }
+        ? { id: touch.identifier, x: touch.clientX, y: touch.clientY, suspended: false }
         : undefined;
     }, { passive: true });
     document.addEventListener('touchmove', event => {
@@ -211,11 +219,6 @@ class MobileReader {
       if (!start.suspended && Math.hypot(x, y) > 12) {
         start.suspended = true;
         suspend(event);
-      }
-      if (start.controls && Math.abs(y) >= CONTROLS_SWIPE_DISTANCE && Math.abs(y) > Math.abs(x) * 1.4
-          && !this.ui?.hasPanel && !this.ui?.isComposing && (window.getSelection()?.isCollapsed ?? true)) {
-        start = undefined;
-        this.showPageControls(y > 0);
       }
     }, { passive: true });
     const endTouch = () => { start = undefined; };
@@ -229,11 +232,19 @@ class MobileReader {
     document.addEventListener('visibilitychange', () => {
       this.observeSleep(this.engine.snapshot);
       this.render();
-      if (document.hidden) { this.savePosition(this.snapshot, true); this.queue.cancelLocate(); }
+      if (document.hidden) {
+        if (this.fullscreenWanted && (this.ownsFullscreen || document.fullscreenElement === document.documentElement)) this.fullscreenRestore = true;
+        this.ui?.closeFloating();
+        this.savePosition(this.snapshot, true);
+        this.queue.cancelLocate();
+      }
       else this.refresh();
     });
     document.addEventListener('fullscreenchange', () => {
-      if (!document.fullscreenElement) this.ownsFullscreen = false;
+      if (!document.fullscreenElement) {
+        if (this.ownsFullscreen && this.fullscreenWanted) this.fullscreenRestore = true;
+        this.ownsFullscreen = false;
+      }
       this.refresh();
     });
     window.addEventListener('pagehide', () => {
@@ -307,6 +318,8 @@ class MobileReader {
   }
 
   private async setFullscreen(enter: boolean, explicitExit = false): Promise<void> {
+    this.fullscreenWanted = enter;
+    if (!enter) this.fullscreenRestore = false;
     const request = ++this.fullscreenRequest;
     const root = document.documentElement;
     try {
@@ -326,6 +339,7 @@ class MobileReader {
         return;
       }
       this.ownsFullscreen = true;
+      this.fullscreenRestore = false;
     } catch {
       if (request === this.fullscreenRequest) this.ui?.message(this.t('fullscreenUnavailable'));
     } finally {
@@ -342,7 +356,7 @@ class MobileReader {
     const immersive = this.readingChrome?.update(page, hide, () => {
       const id = this.adapter.browsing();
       return id ? this.adapter.body(id) : undefined;
-    });
+    }, this.touch && this.settings.immersive);
     this.ui?.layout({ header: page.header, composer: page.composer, immersive });
   }
 
@@ -438,6 +452,7 @@ class MobileReader {
         suspended: this.follow.suspended && this.settings.follow !== 'off',
         rows: this.index.rows, playing: track, browsing: this.reading, complete: this.index.complete,
         scanning: this.scanning, navigating: this.navigating, items: this.items, storageAvailable: this.storage.available,
+        restoreFullscreen: this.fullscreenWanted && this.fullscreenRestore && !document.fullscreenElement,
       });
     });
   }

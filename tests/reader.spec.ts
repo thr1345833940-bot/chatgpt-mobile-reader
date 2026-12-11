@@ -64,12 +64,23 @@ async function swipeBody(page: Page, y: number, x = 0, twoFingers = false): Prom
 }
 
 async function chapter(page: Page, number: number): Promise<void> {
-  await page.locator('.toc-button').click();
+  if (await page.locator('.toc-button').isVisible()) await page.locator('.toc-button').click();
+  else {
+    if (await page.locator('.quick-menu').isHidden()) {
+      if (await page.locator('.bar').isVisible()) await page.locator('.ball').tap();
+      await page.locator('.ball').tap();
+    }
+    await page.locator('.quick-toc').click();
+  }
   await page.getByRole('button', { name: '朗读第 ' + number + ' 条', exact: true }).click();
   await expect(page.locator('.sheet')).not.toBeVisible();
 }
 
 async function expand(page: Page): Promise<void> {
+  if (await page.locator('.bar').isHidden()) {
+    if (await page.locator('.quick-menu').isHidden()) await page.locator('.ball').tap();
+    await page.locator('.quick-more').click();
+  }
   if (await page.locator('.expanded').isHidden()) await page.locator('.compact .title').click();
   await expect(page.locator('.expanded')).toBeVisible();
 }
@@ -314,7 +325,7 @@ test('supports narrow and landscape layouts, dark mode, composer focus and brows
 });
 
 for (const stacked of [false, true]) {
-  test(`a downward swipe reveals the page controls in a ${stacked ? 'stacked' : 'positioned'} thread`, async ({ page }) => {
+  test(`scrolling keeps controls closed; explicit input action preserves drafts in a ${stacked ? 'stacked' : 'positioned'} thread`, async ({ page }) => {
     await load(page, stacked ? 'turns=9&reverse=1&stacked=1' : 'turns=9', 'alpha');
     const header = page.locator('main header');
     const editor = page.locator('#prompt-textarea');
@@ -325,33 +336,35 @@ for (const stacked of [false, true]) {
     await expect(page.locator('.ball')).toBeVisible();
     const readingHeight = await scroller.evaluate(node => node.clientHeight);
     expect(readingHeight).toBe(await page.evaluate(() => innerHeight));
-
     await page.evaluate(() => window.fixture.scroll(0.5));
     const anchor = page.locator('[data-chatgpt-search-message-ids="alpha-a5"]');
     const anchorTop = (await anchor.boundingBox())!.y;
-    await swipeBody(page, 8);
+    for (const y of [8, 28, -28]) await swipeBody(page, y);
     await swipeBody(page, 10, 60);
     await swipeBody(page, 50, 0, true);
     await expect(header).toBeHidden();
-    await swipeBody(page, 28);
+    await expect(page.locator('.quick-menu')).toBeHidden();
+    await expect(page.locator('.bar')).toBeHidden();
+    await page.locator('.ball').tap();
+    await expect(page.locator('.quick-menu')).toBeVisible();
+    await expect(header).toBeHidden();
+    await page.locator('.quick-ask').click();
     await expect(header).toBeVisible();
     await expect(footer).toBeVisible();
-    await expect(page.locator('.bar')).toBeVisible();
+    await expect(editor).toBeFocused();
     expect(await scroller.evaluate(node => node.clientHeight)).toBeLessThan(readingHeight - 80);
     expect(Math.abs((await anchor.boundingBox())!.y - anchorTop)).toBeLessThan(3);
-
     await editor.fill('保留这个草稿');
-    await expect(editor).toBeFocused();
-    await expect(page.locator('.bar')).toBeHidden();
-    await swipeBody(page, -28);
-    await expect(editor).toBeVisible();
     await editor.blur();
     await swipeBody(page, -28);
+    await expect(editor).toBeVisible();
+    await expect(page.locator('.bar')).toBeHidden();
+    await page.locator('.ball').tap();
+    await page.locator('.quick-ask').click();
     await expect(header).toBeHidden();
     await expect(footer).toBeHidden();
-    await expect(page.locator('.ball')).toBeVisible();
     await page.locator('.ball').tap();
-    await expect(editor).toBeVisible();
+    await page.locator('.quick-ask').click();
     await expect(editor).toHaveValue('保留这个草稿');
     expect(await page.evaluate(() => window.fixture.stats.submitted)).toBe(0);
     await page.evaluate(() => window.fixture.navigate('beta'));
@@ -362,7 +375,7 @@ for (const stacked of [false, true]) {
   });
 }
 
-test('immersive reading hides the current ProseMirror composer overlay, including an initially focused editor', async ({ page }) => {
+test('explicit input action reveals the ProseMirror overlay without swipe side effects', async ({ page }) => {
   await load(page, 'turns=9&overlay-composer=1', 'alpha', `
     document.addEventListener('DOMContentLoaded', () => document.querySelector('[role="textbox"]')?.focus());
   `);
@@ -371,17 +384,20 @@ test('immersive reading hides the current ProseMirror composer overlay, includin
   const editor = page.getByRole('textbox', { name: '询问 ChatGPT' });
   await expect(header).toBeHidden();
   await expect(overlay).toBeHidden();
-  await expect(page.locator('.ball')).toBeVisible();
   await swipeBody(page, 28);
+  await expect(overlay).toBeHidden();
+  await page.locator('.ball').tap();
+  await page.locator('.quick-ask').click();
   await expect(header).toBeVisible();
   await expect(overlay).toBeVisible();
   await editor.fill('保留草稿');
   await editor.blur();
-  await swipeBody(page, -28);
+  await page.locator('.ball').tap();
+  await page.locator('.quick-ask').click();
   await expect(header).toBeHidden();
   await expect(overlay).toBeHidden();
   await page.locator('.ball').tap();
-  await expect(overlay).toBeVisible();
+  await page.locator('.quick-ask').click();
   await expect(editor).toHaveText('保留草稿');
   expect(await page.evaluate(() => window.fixture.stats.submitted)).toBe(0);
 });
@@ -949,7 +965,9 @@ test('the player floats on either edge and remembers its position while playback
   await expect(page.locator('.bar')).toBeHidden();
   expect(await page.evaluate(() => window.fixture.active?.audio.paused)).toBe(false);
   await ball.tap();
-  await expect(ball).toBeHidden();
+  await expect(ball).toBeVisible();
+  await expect(page.locator('.quick-menu')).toBeVisible();
+  await page.locator('.quick-more').click();
   await active(page, 'alpha-a1');
   expect(await page.evaluate(() => window.fixture.stats.requests)).toEqual(['alpha-a1']);
   await page.locator('.minimize').tap();
@@ -959,5 +977,6 @@ test('the player floats on either edge and remembers its position while playback
   expect((await ball.boundingBox())!.y).toBeCloseTo(moved.y, 0);
   await expect(page.locator('.bar')).toBeHidden();
   await ball.tap();
-  await expect(page.locator('.bar')).toBeVisible();
+  await expect(page.locator('.quick-menu')).toBeVisible();
+  await expect(page.locator('.bar')).toBeHidden();
 });

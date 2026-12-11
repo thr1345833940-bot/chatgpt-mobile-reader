@@ -130,6 +130,44 @@ small, .scope, .meta, .status, .time, .empty { color: var(--muted); }
   background: var(--accent);
 }
 .ball[data-state="alert"]::after { background: var(--danger); }
+.quick-menu, .bar.floating-details {
+  position: fixed;
+  z-index: 49;
+  left: var(--dock-left);
+  top: var(--dock-top);
+  transform: translate(-100%, -100%);
+  max-height: var(--dock-height);
+  max-width: calc(var(--vw) - 12px);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  background: var(--surface);
+}
+:host([data-dock-side="left"]) .quick-menu,
+:host([data-dock-side="left"]) .bar.floating-details { transform: translate(0, -100%); }
+:host([data-dock-direction="down"]) .quick-menu,
+:host([data-dock-direction="down"]) .bar.floating-details { transform: translate(-100%, 0); }
+:host([data-dock-side="left"][data-dock-direction="down"]) .quick-menu,
+:host([data-dock-side="left"][data-dock-direction="down"]) .bar.floating-details { transform: none; }
+.quick-menu {
+  width: max-content;
+  min-width: 112px;
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 4px;
+  padding: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.quick-menu[data-direction="down"] { flex-direction: column; }
+.quick-menu button { flex: none; min-height: 44px; max-width: 180px; text-align: start; padding: 6px 12px; }
+.quick-play { color: var(--accent); font-weight: 680; }
+.bar.floating-details { width: min(360px, calc(var(--vw) - 12px)); overflow-y: auto; overscroll-behavior: contain; }
+.floating-details .expanded { flex: none; max-height: none; overflow: visible; }
+.floating-details .compact { grid-template-columns: minmax(0, 1fr) 44px; }
+.floating-details .compact > :is(.entry, .main-play) { display: none; }
+.floating-details .title { pointer-events: none; }
+.floating-details .minimize { min-width: 44px; min-height: 44px; }
 .progress-mini { position: absolute; inset: auto 0 0; height: 3px; background: var(--line); }
 .progress-mini > span { display: block; height: 100%; background: var(--accent); width: 0; }
 .expanded {

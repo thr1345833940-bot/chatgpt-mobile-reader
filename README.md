@@ -1,12 +1,12 @@
 # ChatGPT Mobile Reader
 
-[v0.7.0-beta.2 前台试用](docs/release-v0.7.0-beta.2.md) · [安装试用脚本](https://raw.githubusercontent.com/thr1345833940-bot/chatgpt-mobile-reader/work/immersive-reading/dist/chatgpt-mobile-reader.user.js)
+[v0.7.0-beta.3 前台试用](docs/release-v0.7.0-beta.3.md) · [安装试用脚本](https://raw.githubusercontent.com/thr1345833940-bot/chatgpt-mobile-reader/work/immersive-reading/dist/chatgpt-mobile-reader.user.js)
 
 [English](README.en.md) · [安装 v0.5.0](https://github.com/thr1345833940-bot/chatgpt-mobile-reader/releases/download/v0.5.0/chatgpt-mobile-reader.user.js) · [版本记录](CHANGELOG.md)
 
 **在手机上，把长篇 ChatGPT 对话当作有声书来听。**
 
-从一条历史回答开始，继续听同一分支的后续回答。阅读器使用 ChatGPT 的原生朗读音频。播放器位于对话页顶部，可收成贴边悬浮球。对话目录和阅读暂存从底部打开。
+从一条历史回答开始，继续听同一分支的后续回答。阅读器使用 ChatGPT 的原生朗读音频。触屏沉浸阅读保留贴边悬浮球，点球原地展开竖向快捷菜单，详细设置从「更多设置」进入。对话目录和阅读暂存从底部打开。
 
 <p>
   <img src="docs/images/player-zh-CN.png" alt="浅色模式下的顶部播放器" width="253">
@@ -19,7 +19,7 @@
 ## 为长对话设计
 
 - **接着听。** 连续朗读、暂停续播、±10 秒、0.5–3 倍速、原位置重试。完整音频可用时可按原格式下载。若浏览器拦下自动接播，点「继续」即可播放下一条。
-- **腾出阅读空间。** 点播放器右侧的「−」收起，拖动悬浮球可改变高度或换边，再点一下恢复播放器。
+- **腾出阅读空间。** 沉浸时上下翻页保持正文；点悬浮球展开竖向快捷菜单。拖动可改变高度或换边，点正文收起菜单。
 - **快速找到提问。** 播放器的「定位」提供上一问、下一问、开头和末尾。它按当前阅读位置滚动，朗读可以继续。
 - **补齐长对话目录。** 目录保留滚动时已见的问答，并利用网页加载的历史分页。打开目录可点「扫描历史」，扫完回到原阅读位置。
 - **边听边读。** 可按回答或估算段落跟随。手动浏览会暂停跟随，声音继续。点「回到朗读」即可恢复。
@@ -29,7 +29,7 @@
 
 ## 安装
 
-建议从 Firefox Android 和 Tampermonkey 开始。已启用其他 ChatGPT 音频接管脚本时，先在脚本管理器中停用它。安装后刷新对话页，点顶部播放器的标题区展开，可切换「连续朗读」和界面语言。 [安装脚本](https://github.com/thr1345833940-bot/chatgpt-mobile-reader/releases/download/v0.5.0/chatgpt-mobile-reader.user.js) · [中文安装与操作](INSTALL_ZH.md)
+建议从 Firefox Android 和 Tampermonkey 开始。已启用其他 ChatGPT 音频接管脚本时，先在脚本管理器中停用它。安装后刷新对话页，点悬浮球和「更多设置」，可切换「连续朗读」和界面语言。 [安装脚本](https://github.com/thr1345833940-bot/chatgpt-mobile-reader/releases/download/v0.5.0/chatgpt-mobile-reader.user.js) · [中文安装与操作](INSTALL_ZH.md)
 
 ## 已知限制
 

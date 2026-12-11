@@ -26,6 +26,9 @@ interface Actions {
   fontScale(scale: Settings['fontScale']): void;
   immersive(on: boolean): void;
   fullscreen(): void;
+  ballOpen(): void;
+  ask(): void;
+  viewportReleased(): void;
   playerMode(mode: Settings['playerMode']): void;
   moveBall(position: BallPosition): void;
   startSleep(minutes: number, mode: SleepMode): void;
@@ -69,6 +72,7 @@ export interface View {
   navigating?: NavigationTarget;
   items: InboxItem[];
   storageAvailable: boolean;
+  restoreFullscreen: boolean;
 }
 
 function button(label: string, action: (event: MouseEvent) => void, className = ''): HTMLButtonElement {
@@ -115,6 +119,10 @@ export class MobileUI {
   private panelId = crypto.randomUUID();
   private bar!: HTMLElement;
   private ball!: HTMLButtonElement;
+  private quick!: HTMLElement;
+  private quickOpen = false;
+  private detailsOpen = false;
+  private readonly touch: boolean;
   private expanded!: HTMLElement;
   private dialog!: HTMLDialogElement;
   private toc!: HTMLElement;
@@ -148,6 +156,7 @@ export class MobileUI {
 
   constructor(actions: Actions, locale: Locale, touch: boolean) {
     this.actions = actions;
+    this.touch = touch;
     this.locale = locale;
     this.t = translator(locale);
     try {
@@ -186,12 +195,20 @@ export class MobileUI {
     bar.append(compactRow, this.makeNavigation(), expanded, progress);
 
     const ball = button('♫', event => {
-      if (!this.suppressBallClick || event.detail === 0) this.changePlayer('bar');
+      if (!this.suppressBallClick || event.detail === 0) {
+        this.actions.ballOpen();
+        if (this.quickOpen || this.detailsOpen) this.closeFloating();
+        else { this.quickOpen = true; this.layout(); }
+      }
       this.suppressBallClick = false;
     }, 'ball');
     ball.hidden = true;
-    ball.setAttribute('aria-controls', bar.id);
+    ball.setAttribute('aria-controls', 'reader-quick-menu reader-player');
+    ball.setAttribute('aria-expanded', 'false');
     this.ball = ball;
+    this.quick = element('nav', 'quick-menu');
+    this.quick.id = 'reader-quick-menu';
+    this.quick.hidden = true;
 
     const sheet = element('dialog', 'sheet');
     sheet.setAttribute('aria-labelledby', 'sheet-title');
@@ -213,7 +230,7 @@ export class MobileUI {
     selection.hidden = true;
     const toast = statusElement('toast');
     toast.hidden = true;
-    this.root.append(bar, ball, sheet, selection, toast);
+    this.root.append(bar, ball, this.quick, sheet, selection, toast);
     this.bar = this.read('.bar');
     this.expanded = this.read('.expanded');
     this.dialog = this.read('.sheet');
@@ -249,6 +266,26 @@ export class MobileUI {
       button(this.t('inbox'), () => this.open('inbox'), 'entry inbox-button'),
       button('−', () => this.changePlayer('ball'), 'minimize'));
     this.installBallDrag();
+    const quickAction = (name: string, action: () => void, close = true) =>
+      button('', () => { if (close) this.closeFloating(); action(); }, `quick-${name}`);
+    // In an upward menu the first action stays closest to the ball.
+    this.quick.append(
+      quickAction('play', this.actions.toggle),
+      quickAction('previous', () => this.actions.navigate('previous')),
+      quickAction('next', () => this.actions.navigate('next')),
+      quickAction('toc', () => this.open('toc')),
+      quickAction('return', this.actions.returnTo),
+      quickAction('ask', this.actions.ask),
+      quickAction('fullscreen', this.actions.fullscreen, false),
+      quickAction('inbox', () => this.open('inbox')),
+      quickAction('more', () => {
+        this.detailsOpen = true;
+        this.expanded.hidden = false;
+        title.setAttribute('aria-expanded', 'true');
+        this.renderNavigation(this.view?.navigating);
+        this.layout();
+      }),
+    );
 
     const transport = this.read('.transport');
     transport.append(
@@ -343,11 +380,23 @@ export class MobileUI {
     window.visualViewport?.addEventListener('scroll', () => this.layout(), { passive: true });
     document.addEventListener('focusin', () => this.layout());
     document.addEventListener('focusout', () => requestAnimationFrame(() => this.layout()));
+    const outside = (event: Event) => { if (!this.owns(event)) this.closeFloating(); };
+    document.addEventListener('pointerdown', outside, { capture: true, passive: true });
+    document.addEventListener('touchstart', outside, { capture: true, passive: true });
+    document.addEventListener('wheel', outside, { capture: true, passive: true });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !this.panel && (this.quickOpen || this.detailsOpen)) {
+        event.preventDefault();
+        this.closeFloating();
+        this.ball.focus({ preventScroll: true });
+      }
+    });
     this.localize();
     document.body.append(this.host);
   }
 
   private changePlayer(mode: Settings['playerMode']): void {
+    this.closeFloating();
     if (mode === 'ball') {
       this.expanded.hidden = true;
       this.navigationOpen = false;
@@ -355,6 +404,19 @@ export class MobileUI {
     }
     this.playerFocus = mode;
     this.actions.playerMode(mode);
+  }
+
+  closeFloating(): void {
+    if (!this.quickOpen && !this.detailsOpen) return;
+    this.quickOpen = this.detailsOpen = false;
+    this.layout();
+    // Let the action/scroll cancel or replace playback intent before checking a
+    // continuation that was waiting for this viewport to become available.
+    requestAnimationFrame(() => this.actions.viewportReleased());
+  }
+
+  private get floating(): boolean {
+    return Boolean(this.touch && this.view?.settings.immersive || this.view?.settings.playerMode === 'ball');
   }
 
   private positionBall(position: BallPosition | undefined): void {
@@ -378,6 +440,7 @@ export class MobileUI {
       const drag = this.ballDrag;
       if (!drag || drag.id !== event.pointerId
           || (!drag.position && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 7)) return;
+      this.closeFloating();
       const { x, width, top, travel } = this.ballBounds;
       drag.position = {
         side: event.clientX < x + width / 2 ? 'left' : 'right',
@@ -407,7 +470,10 @@ export class MobileUI {
     nav.hidden = true;
     const controls = element('div', 'navigation-actions');
     const targets: NavigationTarget[] = ['start', 'previous', 'next', 'end'];
-    for (const target of targets) controls.append(button('', () => this.actions.navigate(target), `jump-${target}`));
+    for (const target of targets) controls.append(button('', () => {
+      this.closeFloating();
+      this.actions.navigate(target);
+    }, `jump-${target}`));
     const progress = element('div', 'navigation-progress');
     progress.hidden = true;
     progress.append(statusElement('navigation-status'),
@@ -483,6 +549,8 @@ export class MobileUI {
     this.host.lang = this.locale;
     const labels: Record<string, MessageKey> = {
       '.toc-button': 'toc', '.previous': 'previous', '.next': 'next',
+      '.quick-previous': 'questionPrevious', '.quick-next': 'questionNext', '.quick-toc': 'toc',
+      '.quick-ask': 'ask', '.quick-inbox': 'inbox', '.quick-more': 'moreSettings',
       '.navigation-toggle': 'navigation', '.jump-start': 'threadStart', '.jump-end': 'threadEnd',
       '.jump-previous': 'questionPrevious', '.jump-next': 'questionNext', '.stop-navigation': 'stopNavigation',
       '.back10': 'backTen', '.ahead10': 'forwardTen', '.mark': 'mark',
@@ -514,13 +582,13 @@ export class MobileUI {
     return from.querySelector<T>(selector)!;
   }
 
-  get hasPanel(): boolean { return Boolean(this.panel); }
+  get hasPanel(): boolean { return Boolean(this.panel) || this.quickOpen || this.detailsOpen; }
   get isComposing(): boolean { return Boolean(this.chrome.composer?.contains(document.activeElement)); }
 
   owns(event: Event): boolean { return event.composedPath().includes(this.host); }
 
   readingObstruction(): number {
-    if (this.bar.hidden) return 0;
+    if (this.bar.hidden || this.floating) return 0;
     const bottom = this.bar.getBoundingClientRect().bottom;
     if (!this.view?.navigating) return bottom;
     // A jump should align below the controls that remain after its progress row closes.
@@ -547,11 +615,15 @@ export class MobileUI {
     const composer = chrome.composer?.getBoundingClientRect();
     const top = Math.max(y + 6, (header?.height ? header.bottom : y + (chrome.immersive ? 0 : 52)) + 6);
     const bottom = Math.min(viewportBottom, composer && composer.bottom > y ? composer.top : viewportBottom) - 8;
-    const visible = Boolean(this.view?.id) && bottom - top >= BALL_SIZE + 4 && !(width < 760 && this.isComposing);
-    const floating = chrome.immersive || this.view?.settings.playerMode === 'ball';
-    const focusBall = visible && floating && this.bar.contains(this.root.activeElement);
-    this.bar.hidden = !visible || floating;
+    const floating = this.floating;
+    const visible = Boolean(this.view?.id) && bottom - top >= BALL_SIZE + 4
+      && (floating || width >= 760 || !this.isComposing);
+    const focusBall = visible && floating && !this.detailsOpen && this.bar.contains(this.root.activeElement);
+    this.bar.classList.toggle('floating-details', floating);
+    this.bar.hidden = !visible || floating && !this.detailsOpen;
     this.ball.hidden = !visible || !floating;
+    this.quick.hidden = !visible || !floating || !this.quickOpen;
+    this.ball.setAttribute('aria-expanded', String(this.quickOpen || this.detailsOpen));
     this.ballBounds = { x, width, top, travel: Math.max(0, bottom - top - BALL_SIZE) };
     this.positionBall(this.ballDrag?.position ?? this.view?.settings.ball);
     this.host.style.setProperty('--vw', `${width}px`);
@@ -561,6 +633,17 @@ export class MobileUI {
     this.host.style.setProperty('--vb', `${Math.max(0, innerHeight - viewportBottom)}px`);
     this.host.style.setProperty('--player-top', `${top}px`);
     this.host.style.setProperty('--player-bottom', `${bottom}px`);
+    const ballTop = top + ((this.ballDrag?.position ?? this.view?.settings.ball)?.fraction ?? 0.5) * this.ballBounds.travel;
+    const above = Math.max(0, ballTop - top - 6);
+    const below = Math.max(0, bottom - ballTop - BALL_SIZE - 6);
+    const up = above >= Math.min(180, below);
+    const side = (this.ballDrag?.position ?? this.view?.settings.ball)?.side ?? 'right';
+    this.host.dataset.dockSide = side;
+    this.host.dataset.dockDirection = up ? 'up' : 'down';
+    this.quick.dataset.direction = up ? 'up' : 'down';
+    this.host.style.setProperty('--dock-left', `${side === 'left' ? x + 6 : x + width - 6}px`);
+    this.host.style.setProperty('--dock-top', `${up ? ballTop - 6 : ballTop + BALL_SIZE + 6}px`);
+    this.host.style.setProperty('--dock-height', `${up ? above : below}px`);
     this.host.style.setProperty('--hint-bottom', `${Math.min(innerHeight - y - 55, Math.max(8, innerHeight - bottom))}px`);
     if (focusBall) this.ball.focus({ preventScroll: true });
     const pageMode = document.documentElement.dataset.theme ?? document.body?.dataset.theme;
@@ -581,6 +664,7 @@ export class MobileUI {
       text(this.bodyStatus, '');
     }
     if (previous?.id !== view.id) {
+      this.quickOpen = this.detailsOpen = false;
       this.selected.clear();
       this.rowKey = this.drawerKey = '';
       if (this.panel) this.dismiss();
@@ -598,7 +682,9 @@ export class MobileUI {
     text(this.read('.title small'), status || modeStatus);
     this.ball.dataset.state = state.phase === 'blocked' || state.fault ? 'alert'
       : live ? 'active' : 'idle';
-    this.ball.title = status || this.t('openPlayer');
+    const ballLabel = (view.restoreFullscreen ? this.t('restoreFullscreen') + ' · ' : '') + this.t('openPlayer');
+    choiceLabel(this.ball, ballLabel);
+    this.ball.title = status || ballLabel;
     text(this.read('.timer-summary'), sleepStatus);
     this.read<HTMLButtonElement>('.timer-cancel').disabled = view.sleep.kind === 'off';
     if (previous?.settings.sleepMinutes !== view.settings.sleepMinutes) {
@@ -618,6 +704,10 @@ export class MobileUI {
     const center = this.read<HTMLButtonElement>('.center-play');
     text(center, action);
     center.disabled = !view.canStart;
+    text(this.read('.quick-play'), (live ? 'Ⅱ ' : '▶ ') + action);
+    this.read<HTMLButtonElement>('.quick-play').disabled = !view.canStart;
+    this.read<HTMLButtonElement>('.quick-return').disabled = !view.canReturn;
+    text(this.read('.quick-return'), view.suspended ? this.t('resumeFollow') : this.t('returnAudio'));
     this.read<HTMLButtonElement>('.previous').disabled = !view.playing;
     this.read<HTMLButtonElement>('.next').disabled = !view.playing;
     this.read<HTMLButtonElement>('.return').disabled = !view.canReturn;
@@ -643,7 +733,9 @@ export class MobileUI {
     this.read<HTMLSelectElement>('.follow').value = view.settings.follow;
     this.read<HTMLSelectElement>('.language').value = view.settings.language;
     this.read<HTMLInputElement>('.immersive').checked = view.settings.immersive;
-    text(this.read('.fullscreen'), this.t(document.fullscreenElement ? 'exitFullscreen' : 'enterFullscreen'));
+    const fullscreenLabel = this.t(document.fullscreenElement ? 'exitFullscreen' : view.restoreFullscreen ? 'restoreFullscreen' : 'enterFullscreen');
+    text(this.read('.fullscreen'), fullscreenLabel);
+    text(this.read('.quick-fullscreen'), fullscreenLabel);
     this.read<HTMLInputElement>('.debug').checked = view.settings.debug;
     const mode = this.read('.mode');
     mode.setAttribute('aria-pressed', String(view.settings.continuous));
@@ -680,6 +772,7 @@ export class MobileUI {
 
   private open(panel: Panel, fromHistory = false): void {
     if (!this.view?.id) return;
+    this.closeFloating();
     if (!this.panel) {
       this.activeControl = this.root.activeElement instanceof HTMLElement ? this.root.activeElement : undefined;
       if (!fromHistory) {

@@ -15,7 +15,10 @@ async function open(page, { immersive = false, before = '', after = '' } = {}) {
   await expect(page.locator('.toc-button')).toBeAttached();
 }
 async function expand(page) {
-  if (await page.locator('.bar').isHidden()) await page.locator('.ball').tap();
+  if (await page.locator('.bar').isHidden()) {
+    if (await page.locator('.quick-menu').isHidden()) await page.locator('.ball').tap();
+    await page.locator('.quick-more').click();
+  }
   if (await page.locator('.expanded').isHidden()) await page.locator('.compact .title').click();
 }
 

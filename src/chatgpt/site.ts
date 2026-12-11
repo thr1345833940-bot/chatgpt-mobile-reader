@@ -456,6 +456,9 @@ export class ChatGPTAdapter {
     });
   }
 
+  focusComposer(): void { this.editor()?.focus({ preventScroll: true }); }
+  blurComposer(): void { this.editor(true)?.blur(); }
+
   fillDraft(text: string): boolean {
     const editor = this.editor();
     if (!editor || !text) return false;

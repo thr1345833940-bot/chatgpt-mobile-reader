@@ -13,7 +13,6 @@ export interface PageChrome {
 }
 
 export class ReadingChrome {
-  private page: PageChrome = {};
   private hidden?: { header: HTMLElement; composer: HTMLElement; scroller: HTMLElement };
   private surfaces = new Set<HTMLElement>();
   private fades = new Set<HTMLElement>();
@@ -34,19 +33,11 @@ export class ReadingChrome {
     document.head.append(style);
   }
 
-  startsInThread(target: EventTarget | null): boolean {
-    const { thread, header, composer } = this.page;
-    return target instanceof Element && Boolean(thread?.contains(target))
-      && !header?.contains(target) && !composer?.contains(target)
-      && !target.closest('button, [role="button"], [role="menu"], [role="dialog"], input, textarea, [contenteditable="true"]');
-  }
-
-  update(page: PageChrome, hide: boolean, anchor?: () => HTMLElement | undefined): boolean {
-    this.page = page;
+  update(page: PageChrome, hide: boolean, anchor?: () => HTMLElement | undefined, removeMasks = hide): boolean {
     const { header, composer, scroller } = page;
     const previous = this.hidden;
     const next = hide && header && composer && scroller ? { header, composer, scroller } : undefined;
-    this.updateFades(next?.scroller);
+    this.updateFades(removeMasks ? page : {});
     if (next?.header === previous?.header && next?.composer === previous?.composer && next?.scroller === previous?.scroller) {
       return Boolean(next);
     }
@@ -78,15 +69,15 @@ export class ReadingChrome {
     return Boolean(next);
   }
 
-  private updateFades(scroller?: HTMLElement): void {
+  private updateFades({ scroller, header }: PageChrome): void {
     const surfaces = new Set<HTMLElement>();
     const fades = new Set<HTMLElement>();
     const box = scroller?.getBoundingClientRect();
     let node = scroller;
     // Fade masks can be on the scroller or a narrow wrapper, and the top overlay
     // can be its sibling. Keep this bounded to the conversation's outer layers.
-    for (let depth = 0; node && box && depth < 4; depth++, node = node.parentElement ?? undefined) {
-      if (node === document.body || node === document.documentElement || node.getBoundingClientRect().width > box.width + 24) break;
+    for (let depth = 0; node && box && depth < 6; depth++, node = node.parentElement ?? undefined) {
+      if (node === document.body || node === document.documentElement) break;
       surfaces.add(node);
       for (const child of node.children) {
         if (!(child instanceof HTMLElement) || child.contains(scroller!) || child.textContent?.trim()
@@ -100,6 +91,9 @@ export class ReadingChrome {
             && Math.abs(rect.top - box.top) <= 96) fades.add(child);
       }
     }
+    if (header) surfaces.add(header);
+    // The transcript mask is independent of the header/composer recognizers.
+    for (const transcript of scroller?.querySelectorAll<HTMLElement>('[data-rail-chat-transcript]') ?? []) surfaces.add(transcript);
     for (const old of this.surfaces) if (!surfaces.has(old)) old.removeAttribute(READING_SURFACE);
     for (const next of surfaces) if (!this.surfaces.has(next)) next.setAttribute(READING_SURFACE, '');
     for (const old of this.fades) if (!fades.has(old)) old.removeAttribute(HIDDEN_CONTROL);

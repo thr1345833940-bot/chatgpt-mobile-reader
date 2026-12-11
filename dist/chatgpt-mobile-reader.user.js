@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Mobile Reader
 // @namespace    chatgpt-mobile-reader
-// @version      0.7.0-beta.2
+// @version      0.7.0-beta.3
 // @description  A mobile-first reader for ChatGPT with native audio, continuous playback, conversation navigation, and a reading inbox.
 // @description:zh-CN ChatGPT 原生朗读、连续播放、对话目录和阅读暂存
 // @description:zh-TW ChatGPT 原生朗讀、連續播放、對話目錄和閱讀暫存
@@ -2095,7 +2095,6 @@ SOFTWARE.
   var READING_SURFACE = "data-cmr-reading-surface";
   var READER_HIDDEN = `[${HIDDEN_CONTROL}]`;
   var ReadingChrome = class {
-    page = {};
     hidden;
     surfaces = /* @__PURE__ */ new Set();
     fades = /* @__PURE__ */ new Set();
@@ -2114,16 +2113,11 @@ SOFTWARE.
     `;
       document.head.append(style);
     }
-    startsInThread(target) {
-      const { thread, header, composer } = this.page;
-      return target instanceof Element && Boolean(thread?.contains(target)) && !header?.contains(target) && !composer?.contains(target) && !target.closest('button, [role="button"], [role="menu"], [role="dialog"], input, textarea, [contenteditable="true"]');
-    }
-    update(page2, hide, anchor) {
-      this.page = page2;
+    update(page2, hide, anchor, removeMasks = hide) {
       const { header, composer, scroller } = page2;
       const previous = this.hidden;
       const next = hide && header && composer && scroller ? { header, composer, scroller } : void 0;
-      this.updateFades(next?.scroller);
+      this.updateFades(removeMasks ? page2 : {});
       if (next?.header === previous?.header && next?.composer === previous?.composer && next?.scroller === previous?.scroller) {
         return Boolean(next);
       }
@@ -2153,13 +2147,13 @@ SOFTWARE.
       }
       return Boolean(next);
     }
-    updateFades(scroller) {
+    updateFades({ scroller, header }) {
       const surfaces = /* @__PURE__ */ new Set();
       const fades = /* @__PURE__ */ new Set();
       const box = scroller?.getBoundingClientRect();
       let node = scroller;
-      for (let depth = 0; node && box && depth < 4; depth++, node = node.parentElement ?? void 0) {
-        if (node === document.body || node === document.documentElement || node.getBoundingClientRect().width > box.width + 24) break;
+      for (let depth = 0; node && box && depth < 6; depth++, node = node.parentElement ?? void 0) {
+        if (node === document.body || node === document.documentElement) break;
         surfaces.add(node);
         for (const child of node.children) {
           if (!(child instanceof HTMLElement) || child.contains(scroller) || child.textContent?.trim() || child.querySelector("button,a,input,textarea,[contenteditable]")) continue;
@@ -2173,6 +2167,8 @@ SOFTWARE.
           if (rect.width >= box.width * 0.75 && rect.height > 0 && rect.height <= 180 && Math.abs(rect.top - box.top) <= 96) fades.add(child);
         }
       }
+      if (header) surfaces.add(header);
+      for (const transcript of scroller?.querySelectorAll("[data-rail-chat-transcript]") ?? []) surfaces.add(transcript);
       for (const old of this.surfaces) if (!surfaces.has(old)) old.removeAttribute(READING_SURFACE);
       for (const next of surfaces) if (!this.surfaces.has(next)) next.setAttribute(READING_SURFACE, "");
       for (const old of this.fades) if (!fades.has(old)) old.removeAttribute(HIDDEN_CONTROL);
@@ -2623,6 +2619,12 @@ SOFTWARE.
         return box.top <= top + 32 && box.bottom > top && box.bottom < top + 140;
       });
     }
+    focusComposer() {
+      this.editor()?.focus({ preventScroll: true });
+    }
+    blurComposer() {
+      this.editor(true)?.blur();
+    }
     fillDraft(text2) {
       const editor = this.editor();
       if (!editor || !text2) return false;
@@ -2877,6 +2879,9 @@ ${text2}` : text2;
     single: "Single response",
     continuous: "Continuous",
     debug: "Debug",
+    ask: "Ask / hide input",
+    moreSettings: "More settings",
+    restoreFullscreen: "Restore fullscreen",
     enterFullscreen: "Fullscreen reading",
     exitFullscreen: "Exit fullscreen",
     fullscreenUnavailable: "Fullscreen was unavailable. Page immersion is active. Tap Fullscreen reading to try again.",
@@ -3023,6 +3028,9 @@ ${text2}` : text2;
     single: "単独再生",
     continuous: "連続再生",
     debug: "デバッグ",
+    ask: "入力欄を表示／非表示",
+    moreSettings: "詳細設定",
+    restoreFullscreen: "全画面に戻る",
     enterFullscreen: "全画面で読む",
     exitFullscreen: "全画面を終了",
     fullscreenUnavailable: "全画面に切り替えられませんでした。ページの没入表示は有効です。「全画面で読む」で再試行できます。",
@@ -3169,6 +3177,9 @@ ${text2}` : text2;
     single: "单条朗读",
     continuous: "连续朗读",
     debug: "调试",
+    ask: "提问／收起输入框",
+    moreSettings: "更多设置",
+    restoreFullscreen: "恢复全屏",
     enterFullscreen: "全屏阅读",
     exitFullscreen: "退出全屏",
     fullscreenUnavailable: "浏览器未允许全屏，页面沉浸已开启。可再次点「全屏阅读」。",
@@ -3315,6 +3326,9 @@ ${text2}` : text2;
     single: "單則朗讀",
     continuous: "連續朗讀",
     debug: "偵錯",
+    ask: "提問／收起輸入框",
+    moreSettings: "更多設定",
+    restoreFullscreen: "恢復全螢幕",
     enterFullscreen: "全螢幕閱讀",
     exitFullscreen: "退出全螢幕",
     fullscreenUnavailable: "瀏覽器未允許全螢幕，頁面沉浸已開啟。可再次點「全螢幕閱讀」。",
@@ -3730,6 +3744,44 @@ small, .scope, .meta, .status, .time, .empty { color: var(--muted); }
   background: var(--accent);
 }
 .ball[data-state="alert"]::after { background: var(--danger); }
+.quick-menu, .bar.floating-details {
+  position: fixed;
+  z-index: 49;
+  left: var(--dock-left);
+  top: var(--dock-top);
+  transform: translate(-100%, -100%);
+  max-height: var(--dock-height);
+  max-width: calc(var(--vw) - 12px);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  background: var(--surface);
+}
+:host([data-dock-side="left"]) .quick-menu,
+:host([data-dock-side="left"]) .bar.floating-details { transform: translate(0, -100%); }
+:host([data-dock-direction="down"]) .quick-menu,
+:host([data-dock-direction="down"]) .bar.floating-details { transform: translate(-100%, 0); }
+:host([data-dock-side="left"][data-dock-direction="down"]) .quick-menu,
+:host([data-dock-side="left"][data-dock-direction="down"]) .bar.floating-details { transform: none; }
+.quick-menu {
+  width: max-content;
+  min-width: 112px;
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 4px;
+  padding: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.quick-menu[data-direction="down"] { flex-direction: column; }
+.quick-menu button { flex: none; min-height: 44px; max-width: 180px; text-align: start; padding: 6px 12px; }
+.quick-play { color: var(--accent); font-weight: 680; }
+.bar.floating-details { width: min(360px, calc(var(--vw) - 12px)); overflow-y: auto; overscroll-behavior: contain; }
+.floating-details .expanded { flex: none; max-height: none; overflow: visible; }
+.floating-details .compact { grid-template-columns: minmax(0, 1fr) 44px; }
+.floating-details .compact > :is(.entry, .main-play) { display: none; }
+.floating-details .title { pointer-events: none; }
+.floating-details .minimize { min-width: 44px; min-height: 44px; }
 .progress-mini { position: absolute; inset: auto 0 0; height: 3px; background: var(--line); }
 .progress-mini > span { display: block; height: 100%; background: var(--accent); width: 0; }
 .expanded {
@@ -3983,6 +4035,10 @@ textarea {
     panelId = crypto.randomUUID();
     bar;
     ball;
+    quick;
+    quickOpen = false;
+    detailsOpen = false;
+    touch;
     expanded;
     dialog;
     toc;
@@ -4015,6 +4071,7 @@ textarea {
     measure = new ResizeObserver(() => this.layout());
     constructor(actions, locale, touch) {
       this.actions = actions;
+      this.touch = touch;
       this.locale = locale;
       this.t = translator(locale);
       try {
@@ -4061,12 +4118,23 @@ textarea {
       progress.append(element("span"));
       bar.append(compactRow, this.makeNavigation(), expanded, progress);
       const ball = button("♫", (event) => {
-        if (!this.suppressBallClick || event.detail === 0) this.changePlayer("bar");
+        if (!this.suppressBallClick || event.detail === 0) {
+          this.actions.ballOpen();
+          if (this.quickOpen || this.detailsOpen) this.closeFloating();
+          else {
+            this.quickOpen = true;
+            this.layout();
+          }
+        }
         this.suppressBallClick = false;
       }, "ball");
       ball.hidden = true;
-      ball.setAttribute("aria-controls", bar.id);
+      ball.setAttribute("aria-controls", "reader-quick-menu reader-player");
+      ball.setAttribute("aria-expanded", "false");
       this.ball = ball;
+      this.quick = element("nav", "quick-menu");
+      this.quick.id = "reader-quick-menu";
+      this.quick.hidden = true;
       const sheet = element("dialog", "sheet");
       sheet.setAttribute("aria-labelledby", "sheet-title");
       const sheetInner = element("div", "sheet-inner");
@@ -4087,7 +4155,7 @@ textarea {
       selection.hidden = true;
       const toast = statusElement("toast");
       toast.hidden = true;
-      this.root.append(bar, ball, sheet, selection, toast);
+      this.root.append(bar, ball, this.quick, sheet, selection, toast);
       this.bar = this.read(".bar");
       this.expanded = this.read(".expanded");
       this.dialog = this.read(".sheet");
@@ -4126,6 +4194,27 @@ textarea {
         button("−", () => this.changePlayer("ball"), "minimize")
       );
       this.installBallDrag();
+      const quickAction = (name, action, close = true) => button("", () => {
+        if (close) this.closeFloating();
+        action();
+      }, `quick-${name}`);
+      this.quick.append(
+        quickAction("play", this.actions.toggle),
+        quickAction("previous", () => this.actions.navigate("previous")),
+        quickAction("next", () => this.actions.navigate("next")),
+        quickAction("toc", () => this.open("toc")),
+        quickAction("return", this.actions.returnTo),
+        quickAction("ask", this.actions.ask),
+        quickAction("fullscreen", this.actions.fullscreen, false),
+        quickAction("inbox", () => this.open("inbox")),
+        quickAction("more", () => {
+          this.detailsOpen = true;
+          this.expanded.hidden = false;
+          title.setAttribute("aria-expanded", "true");
+          this.renderNavigation(this.view?.navigating);
+          this.layout();
+        })
+      );
       const transport = this.read(".transport");
       transport.append(
         button("", () => this.actions.move(-1), "previous"),
@@ -4225,10 +4314,24 @@ textarea {
       window.visualViewport?.addEventListener("scroll", () => this.layout(), { passive: true });
       document.addEventListener("focusin", () => this.layout());
       document.addEventListener("focusout", () => requestAnimationFrame(() => this.layout()));
+      const outside = (event) => {
+        if (!this.owns(event)) this.closeFloating();
+      };
+      document.addEventListener("pointerdown", outside, { capture: true, passive: true });
+      document.addEventListener("touchstart", outside, { capture: true, passive: true });
+      document.addEventListener("wheel", outside, { capture: true, passive: true });
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && !this.panel && (this.quickOpen || this.detailsOpen)) {
+          event.preventDefault();
+          this.closeFloating();
+          this.ball.focus({ preventScroll: true });
+        }
+      });
       this.localize();
       document.body.append(this.host);
     }
     changePlayer(mode) {
+      this.closeFloating();
       if (mode === "ball") {
         this.expanded.hidden = true;
         this.navigationOpen = false;
@@ -4236,6 +4339,15 @@ textarea {
       }
       this.playerFocus = mode;
       this.actions.playerMode(mode);
+    }
+    closeFloating() {
+      if (!this.quickOpen && !this.detailsOpen) return;
+      this.quickOpen = this.detailsOpen = false;
+      this.layout();
+      requestAnimationFrame(() => this.actions.viewportReleased());
+    }
+    get floating() {
+      return Boolean(this.touch && this.view?.settings.immersive || this.view?.settings.playerMode === "ball");
     }
     positionBall(position) {
       if (!position) return;
@@ -4258,6 +4370,7 @@ textarea {
       this.ball.addEventListener("pointermove", (event) => {
         const drag = this.ballDrag;
         if (!drag || drag.id !== event.pointerId || !drag.position && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 7) return;
+        this.closeFloating();
         const { x, width, top, travel } = this.ballBounds;
         drag.position = {
           side: event.clientX < x + width / 2 ? "left" : "right",
@@ -4286,7 +4399,10 @@ textarea {
       nav.hidden = true;
       const controls = element("div", "navigation-actions");
       const targets = ["start", "previous", "next", "end"];
-      for (const target of targets) controls.append(button("", () => this.actions.navigate(target), `jump-${target}`));
+      for (const target of targets) controls.append(button("", () => {
+        this.closeFloating();
+        this.actions.navigate(target);
+      }, `jump-${target}`));
       const progress = element("div", "navigation-progress");
       progress.hidden = true;
       progress.append(
@@ -4359,6 +4475,12 @@ textarea {
         ".toc-button": "toc",
         ".previous": "previous",
         ".next": "next",
+        ".quick-previous": "questionPrevious",
+        ".quick-next": "questionNext",
+        ".quick-toc": "toc",
+        ".quick-ask": "ask",
+        ".quick-inbox": "inbox",
+        ".quick-more": "moreSettings",
         ".navigation-toggle": "navigation",
         ".jump-start": "threadStart",
         ".jump-end": "threadEnd",
@@ -4405,7 +4527,7 @@ textarea {
       return from.querySelector(selector);
     }
     get hasPanel() {
-      return Boolean(this.panel);
+      return Boolean(this.panel) || this.quickOpen || this.detailsOpen;
     }
     get isComposing() {
       return Boolean(this.chrome.composer?.contains(document.activeElement));
@@ -4414,7 +4536,7 @@ textarea {
       return event.composedPath().includes(this.host);
     }
     readingObstruction() {
-      if (this.bar.hidden) return 0;
+      if (this.bar.hidden || this.floating) return 0;
       const bottom = this.bar.getBoundingClientRect().bottom;
       if (!this.view?.navigating) return bottom;
       return bottom - Math.max(0, this.read(".navigation-progress").getBoundingClientRect().bottom - this.read(".navigation-actions").getBoundingClientRect().bottom);
@@ -4438,11 +4560,14 @@ textarea {
       const composer = chrome.composer?.getBoundingClientRect();
       const top = Math.max(y + 6, (header?.height ? header.bottom : y + (chrome.immersive ? 0 : 52)) + 6);
       const bottom = Math.min(viewportBottom, composer && composer.bottom > y ? composer.top : viewportBottom) - 8;
-      const visible = Boolean(this.view?.id) && bottom - top >= BALL_SIZE + 4 && !(width < 760 && this.isComposing);
-      const floating = chrome.immersive || this.view?.settings.playerMode === "ball";
-      const focusBall = visible && floating && this.bar.contains(this.root.activeElement);
-      this.bar.hidden = !visible || floating;
+      const floating = this.floating;
+      const visible = Boolean(this.view?.id) && bottom - top >= BALL_SIZE + 4 && (floating || width >= 760 || !this.isComposing);
+      const focusBall = visible && floating && !this.detailsOpen && this.bar.contains(this.root.activeElement);
+      this.bar.classList.toggle("floating-details", floating);
+      this.bar.hidden = !visible || floating && !this.detailsOpen;
       this.ball.hidden = !visible || !floating;
+      this.quick.hidden = !visible || !floating || !this.quickOpen;
+      this.ball.setAttribute("aria-expanded", String(this.quickOpen || this.detailsOpen));
       this.ballBounds = { x, width, top, travel: Math.max(0, bottom - top - BALL_SIZE) };
       this.positionBall(this.ballDrag?.position ?? this.view?.settings.ball);
       this.host.style.setProperty("--vw", `${width}px`);
@@ -4452,6 +4577,17 @@ textarea {
       this.host.style.setProperty("--vb", `${Math.max(0, innerHeight - viewportBottom)}px`);
       this.host.style.setProperty("--player-top", `${top}px`);
       this.host.style.setProperty("--player-bottom", `${bottom}px`);
+      const ballTop = top + ((this.ballDrag?.position ?? this.view?.settings.ball)?.fraction ?? 0.5) * this.ballBounds.travel;
+      const above = Math.max(0, ballTop - top - 6);
+      const below = Math.max(0, bottom - ballTop - BALL_SIZE - 6);
+      const up = above >= Math.min(180, below);
+      const side = (this.ballDrag?.position ?? this.view?.settings.ball)?.side ?? "right";
+      this.host.dataset.dockSide = side;
+      this.host.dataset.dockDirection = up ? "up" : "down";
+      this.quick.dataset.direction = up ? "up" : "down";
+      this.host.style.setProperty("--dock-left", `${side === "left" ? x + 6 : x + width - 6}px`);
+      this.host.style.setProperty("--dock-top", `${up ? ballTop - 6 : ballTop + BALL_SIZE + 6}px`);
+      this.host.style.setProperty("--dock-height", `${up ? above : below}px`);
       this.host.style.setProperty("--hint-bottom", `${Math.min(innerHeight - y - 55, Math.max(8, innerHeight - bottom))}px`);
       if (focusBall) this.ball.focus({ preventScroll: true });
       const pageMode = document.documentElement.dataset.theme ?? document.body?.dataset.theme;
@@ -4470,6 +4606,7 @@ textarea {
         text(this.bodyStatus, "");
       }
       if (previous?.id !== view.id) {
+        this.quickOpen = this.detailsOpen = false;
         this.selected.clear();
         this.rowKey = this.drawerKey = "";
         if (this.panel) this.dismiss();
@@ -4484,7 +4621,9 @@ textarea {
       const modeStatus = view.settings.continuous ? elapsed ? `${this.t("continuous")} · ${elapsed}` : this.t("continuousReady") : elapsed || this.t("expand");
       text(this.read(".title small"), status || modeStatus);
       this.ball.dataset.state = state.phase === "blocked" || state.fault ? "alert" : live ? "active" : "idle";
-      this.ball.title = status || this.t("openPlayer");
+      const ballLabel = (view.restoreFullscreen ? this.t("restoreFullscreen") + " · " : "") + this.t("openPlayer");
+      choiceLabel(this.ball, ballLabel);
+      this.ball.title = status || ballLabel;
       text(this.read(".timer-summary"), sleepStatus);
       this.read(".timer-cancel").disabled = view.sleep.kind === "off";
       if (previous?.settings.sleepMinutes !== view.settings.sleepMinutes) {
@@ -4504,6 +4643,10 @@ textarea {
       const center = this.read(".center-play");
       text(center, action);
       center.disabled = !view.canStart;
+      text(this.read(".quick-play"), (live ? "Ⅱ " : "▶ ") + action);
+      this.read(".quick-play").disabled = !view.canStart;
+      this.read(".quick-return").disabled = !view.canReturn;
+      text(this.read(".quick-return"), view.suspended ? this.t("resumeFollow") : this.t("returnAudio"));
       this.read(".previous").disabled = !view.playing;
       this.read(".next").disabled = !view.playing;
       this.read(".return").disabled = !view.canReturn;
@@ -4529,7 +4672,9 @@ textarea {
       this.read(".follow").value = view.settings.follow;
       this.read(".language").value = view.settings.language;
       this.read(".immersive").checked = view.settings.immersive;
-      text(this.read(".fullscreen"), this.t(document.fullscreenElement ? "exitFullscreen" : "enterFullscreen"));
+      const fullscreenLabel = this.t(document.fullscreenElement ? "exitFullscreen" : view.restoreFullscreen ? "restoreFullscreen" : "enterFullscreen");
+      text(this.read(".fullscreen"), fullscreenLabel);
+      text(this.read(".quick-fullscreen"), fullscreenLabel);
       this.read(".debug").checked = view.settings.debug;
       const mode = this.read(".mode");
       mode.setAttribute("aria-pressed", String(view.settings.continuous));
@@ -4562,6 +4707,7 @@ textarea {
     }
     open(panel, fromHistory = false) {
       if (!this.view?.id) return;
+      this.closeFloating();
       if (!this.panel) {
         this.activeControl = this.root.activeElement instanceof HTMLElement ? this.root.activeElement : void 0;
         if (!fromHistory) {
@@ -4808,7 +4954,6 @@ textarea {
   };
 
   // src/main.ts
-  var CONTROLS_SWIPE_DISTANCE = 20;
   var FAULT = {
     startup: "faultStartup",
     interrupted: "faultInterrupted",
@@ -4884,6 +5029,8 @@ textarea {
     mediaPhase;
     fullscreenRequest = 0;
     ownsFullscreen = false;
+    fullscreenWanted = false;
+    fullscreenRestore = false;
     constructor() {
       this.capture.install();
       if (document.body) this.mount();
@@ -4912,6 +5059,7 @@ textarea {
         language: (language) => this.updateSettings({ language }),
         fontScale: (fontScale) => this.updateSettings({ fontScale }),
         immersive: (immersive) => {
+          this.ui?.closeFloating();
           this.updateSettings({ immersive });
           this.showPageControls(!immersive);
           void this.setFullscreen(immersive);
@@ -4925,8 +5073,16 @@ textarea {
             void this.setFullscreen(true);
           }
         },
+        ballOpen: () => {
+          if (this.fullscreenWanted && this.fullscreenRestore && !document.fullscreenElement) void this.setFullscreen(true);
+        },
+        ask: () => {
+          if (this.controlsRevealed) this.adapter.blurComposer();
+          this.showPageControls(!this.controlsRevealed);
+          if (this.controlsRevealed) this.adapter.focusComposer();
+        },
+        viewportReleased: () => this.refresh(),
         playerMode: (playerMode) => {
-          if (playerMode === "bar") this.showPageControls(true);
           this.updateSettings({ playerMode });
         },
         moveBall: (ball) => this.updateSettings({ ball }),
@@ -4996,8 +5152,7 @@ textarea {
       let start;
       document.addEventListener("touchstart", (event) => {
         const touch = event.touches.length === 1 ? event.touches[0] : void 0;
-        const controls = this.touch && this.settings.immersive && this.readingChrome?.startsInThread(event.target) && !this.ui?.hasPanel && (window.getSelection()?.isCollapsed ?? true);
-        start = touch && !this.ui?.owns(event) ? { id: touch.identifier, x: touch.clientX, y: touch.clientY, controls: Boolean(controls), suspended: false } : void 0;
+        start = touch && !this.ui?.owns(event) ? { id: touch.identifier, x: touch.clientX, y: touch.clientY, suspended: false } : void 0;
       }, { passive: true });
       document.addEventListener("touchmove", (event) => {
         const touch = event.touches[0];
@@ -5007,10 +5162,6 @@ textarea {
         if (!start.suspended && Math.hypot(x, y) > 12) {
           start.suspended = true;
           suspend(event);
-        }
-        if (start.controls && Math.abs(y) >= CONTROLS_SWIPE_DISTANCE && Math.abs(y) > Math.abs(x) * 1.4 && !this.ui?.hasPanel && !this.ui?.isComposing && (window.getSelection()?.isCollapsed ?? true)) {
-          start = void 0;
-          this.showPageControls(y > 0);
         }
       }, { passive: true });
       const endTouch = () => {
@@ -5026,12 +5177,17 @@ textarea {
         this.observeSleep(this.engine.snapshot);
         this.render();
         if (document.hidden) {
+          if (this.fullscreenWanted && (this.ownsFullscreen || document.fullscreenElement === document.documentElement)) this.fullscreenRestore = true;
+          this.ui?.closeFloating();
           this.savePosition(this.snapshot, true);
           this.queue.cancelLocate();
         } else this.refresh();
       });
       document.addEventListener("fullscreenchange", () => {
-        if (!document.fullscreenElement) this.ownsFullscreen = false;
+        if (!document.fullscreenElement) {
+          if (this.ownsFullscreen && this.fullscreenWanted) this.fullscreenRestore = true;
+          this.ownsFullscreen = false;
+        }
         this.refresh();
       });
       window.addEventListener("pagehide", () => {
@@ -5102,6 +5258,8 @@ textarea {
       this.render();
     }
     async setFullscreen(enter, explicitExit = false) {
+      this.fullscreenWanted = enter;
+      if (!enter) this.fullscreenRestore = false;
       const request = ++this.fullscreenRequest;
       const root = document.documentElement;
       try {
@@ -5120,6 +5278,7 @@ textarea {
           return;
         }
         this.ownsFullscreen = true;
+        this.fullscreenRestore = false;
       } catch {
         if (request === this.fullscreenRequest) this.ui?.message(this.t("fullscreenUnavailable"));
       } finally {
@@ -5134,7 +5293,7 @@ textarea {
       const immersive = this.readingChrome?.update(page2, hide, () => {
         const id = this.adapter.browsing();
         return id ? this.adapter.body(id) : void 0;
-      });
+      }, this.touch && this.settings.immersive);
       this.ui?.layout({ header: page2.header, composer: page2.composer, immersive });
     }
     changed(value) {
@@ -5247,7 +5406,8 @@ textarea {
           scanning: this.scanning,
           navigating: this.navigating,
           items: this.items,
-          storageAvailable: this.storage.available
+          storageAvailable: this.storage.available,
+          restoreFullscreen: this.fullscreenWanted && this.fullscreenRestore && !document.fullscreenElement
         });
       });
     }
