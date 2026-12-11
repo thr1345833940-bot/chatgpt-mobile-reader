@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Mobile Reader
 // @namespace    chatgpt-mobile-reader
-// @version      0.6.1
+// @version      0.7.0-beta.1
 // @description  A mobile-first reader for ChatGPT with native audio, continuous playback, conversation navigation, and a reading inbox.
 // @description:zh-CN ChatGPT 原生朗读、连续播放、对话目录和阅读暂存
 // @description:zh-TW ChatGPT 原生朗讀、連續播放、對話目錄和閱讀暫存
@@ -75,7 +75,7 @@ SOFTWARE.
     if (before.key !== after.key) return true;
     if (before.user && after.user && (before.user.id !== after.user.id || before.user.text !== after.user.text)) return true;
     if (!before.answer || !after.answer) return false;
-    if (before.answer.id !== after.answer.id) return true;
+    if (before.answer.id !== after.answer.id && !before.answer.nativeIds?.includes(after.answer.id) && !after.answer.nativeIds?.includes(before.answer.id)) return true;
     return before.answer.state === "ready" && after.answer.state === "ready" && before.answer.text !== after.answer.text;
   }
   function keepObservedMessages(before, after) {
@@ -101,6 +101,9 @@ SOFTWARE.
   var ObservedWindows = class {
     windows = [];
     current = [];
+    get segments() {
+      return this.windows;
+    }
     clear() {
       this.windows = [];
       this.current = [];
@@ -368,37 +371,52 @@ SOFTWARE.
         const discarded = this.windows.observe(turns);
         if (discarded.length) this.invalidate(discarded, visible);
       }
-      if (!visible.length) return;
-      if (newest && !busy) this.lastConfirmed = [...turns].reverse().find((turn) => turn.answer)?.answer?.id;
-      const source = ordered ? [...this.observed.values()].sort((first, second) => first.order - second.order) : this.windows.current;
-      if (this.graph && visible.some((message) => message.nativeId && !this.graph?.positions.has(message.nativeId))) {
+      if (!visible.length) {
+        this.rows = this.rows.map((row) => ({ ...row, mounted: false }));
+        return;
+      }
+      const source = ordered ? [...this.observed.values()].sort((first, second) => first.order - second.order) : this.windows.segments.flat();
+      const positionIn = (path2, message) => [message.nativeId ?? message.id, ...message.nativeIds ?? []].map((id) => path2.positions.get(id)).find((position) => position !== void 0);
+      if (this.graph && visible.some((message) => message.nativeId && positionIn(this.graph, message) === void 0)) {
         this.graph = void 0;
       }
       const path = [this.graph, this.paged].find((candidate) => {
         if (!candidate) return false;
         let previous = -1;
         return visible.every((message) => {
-          const position = candidate.positions.get(message.nativeId ?? message.id);
+          const position = positionIn(candidate, message);
           if (position === void 0 || position <= previous) return false;
           previous = position;
           return true;
         });
       });
       this.complete = Boolean(path?.complete && !busy);
+      this.lastConfirmed = !busy && path ? [...path.branch].reverse().find((message) => message.role === "assistant")?.id : void 0;
       if (path && !busy && (path.complete || source.every((turn) => [turn.user, turn.answer].every((message) => !message || path.positions.has(message.nativeId ?? message.id))))) {
-        const byId = new Map(visible.map((message) => [message.id, message]));
+        const byId = new Map(visible.flatMap((message) => [message.id, ...message.nativeIds ?? []].map((id) => [id, message])));
         const pathTurns = path.branch.map((message, order) => ({
           key: message.id,
           order,
-          [message.role === "user" ? "user" : "answer"]: byId.get(message.id) ?? message
+          [message.role === "user" ? "user" : "answer"]: { ...byId.get(message.id) ?? message, id: message.id, nativeId: message.id }
         }));
-        this.rows = addRows(pathTurns, ids, busy);
+        this.rows = addRows(pathTurns, new Set(byId.keys()), busy);
         return;
       }
-      this.rows = addRows(source, ids, busy);
+      if (ordered) this.rows = addRows(source, ids, busy);
+      else {
+        this.rows = [];
+        for (const [segment, window2] of this.windows.segments.entries()) {
+          for (const row of addRows(window2, ids, busy)) {
+            this.rows.push({ ...row, group: segment, number: this.rows.length + 1, rank: this.rows.length });
+          }
+        }
+      }
+    }
+    get evidenceKey() {
+      return JSON.stringify([this.complete, this.busy, this.rows.map((row) => [row.id, row.group, row.mounted, row.answer?.state])]);
     }
     get(id) {
-      return this.rows.find((row) => row.id === id || row.userId === id);
+      return this.rows.find((row) => row.id === id || row.userId === id || row.answer?.nativeIds?.includes(id));
     }
     invalidated(id, since) {
       return (this.invalid.get(id) ?? 0) > since;
@@ -410,7 +428,7 @@ SOFTWARE.
         const candidate = this.rows[index];
         if (row.group !== candidate.group) return { kind: "gap" };
         if (candidate.answer?.state === "ready") return { kind: "track", row: candidate };
-        if (candidate.answer?.state === "generating" || !candidate.answer && this.busy) return { kind: "generating" };
+        if (candidate.answer?.state === "generating" || !candidate.answer) return { kind: "generating" };
         if (candidate.answer?.state === "unavailable") return { kind: "gap" };
       }
       if (direction === 1 && this.busy) return { kind: "generating" };
@@ -509,6 +527,8 @@ SOFTWARE.
     retainedObjects = /* @__PURE__ */ new WeakSet();
     resolving = /* @__PURE__ */ new WeakMap();
     historyJobs = /* @__PURE__ */ new Map();
+    historyRequests = /* @__PURE__ */ new Map();
+    historySerial = 0;
     nativePlay = HTMLMediaElement.prototype.play;
     hooks;
     constructor(hooks) {
@@ -523,6 +543,8 @@ SOFTWARE.
         if (speechUrl(url)) {
           const ticket = capture.hooks.ticket(messageId(url));
           if (!ticket) return nativeFetch.call(this, input, init);
+          const conversation = url.searchParams.get("conversation_id");
+          if (conversation && conversation !== ticket.conversation) return nativeFetch.call(this, input, init);
           if (!capture.hooks.isCurrent(ticket)) {
             return Promise.reject(new DOMException("Read Aloud was replaced", "AbortError"));
           }
@@ -536,8 +558,18 @@ SOFTWARE.
         const historyId = graph || paged;
         if (historyId) {
           const before = graph ? void 0 : url.searchParams.get("before");
-          void response.then((value) => capture.readHistory(historyId, value, before)).catch(() => {
-          });
+          const token = capture.hooks.historyToken?.(historyId);
+          if (token !== void 0) {
+            const key = JSON.stringify([token, historyId, graph ? "graph" : "page", before]);
+            const serial = ++capture.historySerial;
+            capture.historyJobs.get(key)?.abort();
+            capture.historyRequests.delete(key);
+            capture.historyRequests.set(key, serial);
+            while (capture.historyRequests.size > 64) capture.historyRequests.delete(capture.historyRequests.keys().next().value);
+            const current = () => capture.hooks.historyToken?.(historyId) === token && capture.historyRequests.get(key) === serial;
+            void response.then((value) => capture.readHistory(historyId, value, before, key, current)).catch(() => {
+            });
+          }
         }
         return response;
       };
@@ -797,9 +829,13 @@ SOFTWARE.
       this.resolving.set(audio, play);
       return play;
     }
-    async readHistory(id, response, before) {
-      if (!response.ok || !/json/i.test(response.headers.get("content-type") ?? "") || !response.body) return;
-      const key = JSON.stringify([id, before === void 0 ? "graph" : "page", before]);
+    resetHistory() {
+      for (const controller of this.historyJobs.values()) controller.abort();
+      this.historyJobs.clear();
+      this.historyRequests.clear();
+    }
+    async readHistory(id, response, before, key, current) {
+      if (!current() || !response.ok || !/json/i.test(response.headers.get("content-type") ?? "") || !response.body) return;
       this.historyJobs.get(key)?.abort();
       this.historyJobs.delete(key);
       const controller = new AbortController();
@@ -813,7 +849,7 @@ SOFTWARE.
       try {
         const blob = await readBody(response.clone(), HISTORY_LIMIT, controller.signal);
         const json = JSON.parse(await blob.text());
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !current()) return;
         if (before === void 0) {
           const branch = parseBranch(json);
           if (branch?.length) this.hooks.history(id, { kind: "branch", branch });
@@ -967,7 +1003,7 @@ SOFTWARE.
         position: session?.position ?? 0,
         duration,
         seekEnd: Number.isFinite(seekEnd) ? seekEnd : 0,
-        rate: this.rate,
+        rate: audio?.playbackRate ?? this.rate,
         download: Boolean(session && this.blob(session)),
         checkingEnd: Boolean(session?.checkingEnd)
       };
@@ -981,6 +1017,7 @@ SOFTWARE.
         ownsAudio: false,
         wanted: true,
         playAttempt: 0,
+        rateCorrections: 0,
         position: target && "seconds" in target ? target.seconds : 0,
         expected,
         knownDuration: expected,
@@ -1126,6 +1163,7 @@ SOFTWARE.
     setRate(rate) {
       if (!Number.isFinite(rate)) return;
       this.rate = Math.max(0.5, Math.min(3, rate));
+      if (this.session) this.session.rateCorrections = 0;
       if (this.session?.audio) this.tune(this.session.audio);
       this.update();
     }
@@ -1171,9 +1209,13 @@ SOFTWARE.
       session.listeners = listener;
       const options = { signal: listener.signal };
       const active = () => this.session === session && session.audio === audio;
-      for (const event of ["timeupdate", "durationchange", "progress", "loadedmetadata", "canplay", "seeked", "playing"]) {
+      for (const event of ["timeupdate", "durationchange", "progress", "loadedmetadata", "canplay", "seeked", "playing", "ratechange"]) {
         audio.addEventListener(event, () => {
           if (!active()) return;
+          if ((event === "playing" || event === "loadedmetadata" || event === "ratechange") && session.wanted && audio.playbackRate !== this.rate && session.rateCorrections < 3) {
+            session.rateCorrections++;
+            this.tune(audio);
+          }
           this.applyTarget(session);
           if (session.target && session.wanted) {
             this.update("buffering");
@@ -1456,7 +1498,7 @@ SOFTWARE.
     }
     ticketFor(nativeId) {
       if (!nativeId) return this.currentTicket;
-      if (this.currentTicket && (!this.currentTicket.nativeId || this.currentTicket.nativeId === nativeId)) return this.currentTicket;
+      if (this.currentTicket && (!this.currentTicket.nativeId || this.currentTicket.nativeId === nativeId || this.currentTicket.nativeIds?.includes(nativeId))) return this.currentTicket;
       return this.recent.get(nativeId);
     }
     isCurrent(ticket) {
@@ -1490,7 +1532,7 @@ SOFTWARE.
       }
       void this.start({ id, target, duration, retries: { resumed: false, rebuilt: false, loaded: false } }, true);
     }
-    async start(intent, allowLocate) {
+    async start(intent, allowLocate, preparedButton) {
       this.options.sync();
       this.reset();
       if (!this.options.permitsNewPlayback()) return;
@@ -1528,7 +1570,7 @@ SOFTWARE.
         this.publish();
         return;
       }
-      let button2 = this.adapter.readButton(intent.id);
+      let button2 = preparedButton?.isConnected ? preparedButton : this.adapter.readButton(intent.id);
       if (!button2) {
         this.notice = "locating";
         this.publish();
@@ -1560,16 +1602,17 @@ SOFTWARE.
       const conversation = this.adapter.id;
       if (!conversation) return;
       this.notice = void 0;
-      const ticket = { serial: ++this.serial, conversation, id, nativeId };
+      const nativeIds = this.index.get(id)?.answer?.nativeIds;
+      const ticket = { serial: ++this.serial, conversation, id, nativeId, nativeIds };
       this.currentTicket = ticket;
       this.revision = this.index.revision;
-      if (nativeId) this.recent.set(nativeId, ticket);
+      for (const key of nativeIds ?? (nativeId ? [nativeId] : [])) this.recent.set(key, ticket);
       while (this.recent.size > 12) this.recent.delete(this.recent.keys().next().value);
       this.engine.begin(ticket, intent.target, intent.duration);
     }
     relative(id) {
       const target = this.index.get(id);
-      const mounted = this.adapter.members().map((key) => this.index.get(key)).filter((row) => Boolean(row));
+      const mounted = this.adapter.members().map((key) => this.index.get(key)).filter((row) => Boolean(row && row.group === target?.group));
       if (!target || !mounted.length) return { direction: 0 };
       const earliest = Math.min(...mounted.map((row) => row.rank));
       const latest = Math.max(...mounted.map((row) => row.rank));
@@ -1585,9 +1628,11 @@ SOFTWARE.
         return;
       }
       const ticket = this.currentTicket;
-      if (!ticket || !this.waiting || this.forward || this.engine.snapshot.phase !== "ended") return;
+      if (!ticket || !this.waiting || this.forward || this.engine.snapshot.phase !== "ended" || !this.options.continuous() || !this.options.permitsNewPlayback()) return;
       const next = this.index.step(ticket.id, 1);
-      if (next.kind === "track" && (next.row.mounted || this.options.follows()) || next.kind === "end" || this.waiting === "generating" && next.kind !== "generating") this.scheduleAdvance(ticket);
+      const needsLocate = next.kind === "gap" || next.kind === "track" && !next.row.mounted;
+      const ready2 = next.kind === "track" && next.row.mounted && this.adapter.readButton(next.row.id);
+      if (ready2 || next.kind === "end" || (needsLocate || next.kind === "track") && this.options.canLocate() && this.searchChanged(ticket) || this.waiting === "generating" && next.kind !== "generating") this.scheduleAdvance(ticket);
     }
     onModeChange() {
       const ticket = this.currentTicket;
@@ -1621,7 +1666,10 @@ SOFTWARE.
       if (this.lastPhase === value.phase) return;
       this.lastPhase = value.phase;
       this.options.debug(value.fault ? `${value.phase}/${value.fault}` : value.phase);
-      if (value.phase === "ended") this.scheduleAdvance(value.ticket);
+      if (value.phase === "ended") {
+        if (this.options.continuous()) this.waiting = "gap";
+        this.scheduleAdvance(value.ticket);
+      }
       if (value.phase === "error") {
         const ticket = value.ticket;
         queueMicrotask(() => this.recover(ticket));
@@ -1662,17 +1710,21 @@ SOFTWARE.
       if (id !== this.intent?.id || !manual && !this.options.permitsNewPlayback()) return;
       const step = this.index.step(id, direction);
       if (step.kind === "track") {
-        if (manual || step.row.mounted || this.options.follows()) {
+        if (step.row.mounted && this.adapter.readButton(step.row.id) || manual && direction < 0) {
           this.open(step.row.id);
         } else {
           this.notice = "next-locate";
           this.waiting = "locate";
           this.publish();
+          const ticket2 = this.currentTicket;
+          if (ticket2 && allowSearch && (manual || this.options.canLocate()) && (manual || this.searchChanged(ticket2))) {
+            void this.searchForward(ticket2, manual, step.row.id);
+          }
         }
         return;
       }
       const ticket = this.currentTicket;
-      if (direction === 1 && ticket && allowSearch && (manual || this.searched !== ticket) && (manual || this.options.follows()) && (step.kind === "gap" || step.kind === "end" && !this.index.complete)) {
+      if (direction === 1 && ticket && allowSearch && (manual || this.searchChanged(ticket)) && (manual || this.options.canLocate()) && step.kind === "gap") {
         void this.searchForward(ticket, manual);
         return;
       }
@@ -1681,18 +1733,30 @@ SOFTWARE.
       this.waiting = step.kind === "generating" ? "generating" : step.kind === "gap" ? "gap" : void 0;
       this.publish();
     }
-    async searchForward(ticket, manual) {
+    searchChanged(ticket) {
+      return this.searched?.ticket !== ticket || this.searched.evidence !== this.coverageKey;
+    }
+    get coverageKey() {
+      const controls = this.adapter.members().filter((id) => this.adapter.readButton(id));
+      return this.index.evidenceKey + JSON.stringify(controls);
+    }
+    async searchForward(ticket, manual, target) {
       const controller = new AbortController();
       this.forward = { controller, manual };
-      this.searched = ticket;
+      this.searched = { ticket, evidence: this.coverageKey };
       this.waiting = "gap";
       this.notice = "next-scan";
       this.publish();
+      let button2;
       try {
-        await this.adapter.navigation.seekFollowing(ticket.id, controller.signal, () => {
-          if (!manual && !this.options.follows()) this.cancelLocate();
+        const sample = () => {
+          if (!manual && !this.options.canLocate()) this.cancelLocate();
           else this.options.sync();
-        }, () => {
+        };
+        if (target) {
+          const found = await this.adapter.navigation.locate(target, controller.signal, () => this.relative(target), sample);
+          if (found && !controller.signal.aborted) button2 = await this.adapter.resolveReadButton(target, controller.signal);
+        } else await this.adapter.navigation.seekFollowing(ticket.id, controller.signal, sample, () => {
           const step = this.index.step(ticket.id, 1);
           return step.kind === "track" || step.kind === "generating";
         }, () => this.relative(ticket.id));
@@ -1700,6 +1764,11 @@ SOFTWARE.
         if (this.forward?.controller === controller) this.forward = void 0;
       }
       if (controller.signal.aborted || !this.isCurrent(ticket) || !manual && !this.options.continuous()) return;
+      this.searched = { ticket, evidence: this.coverageKey };
+      if (target && button2?.isConnected && this.index.get(target)?.answer?.state === "ready") {
+        void this.start({ id: target, duration: 0, retries: { resumed: false, rebuilt: false, loaded: false } }, false, button2);
+        return;
+      }
       this.advanceFromCurrent(1, manual, false);
     }
     stopForward() {
@@ -2079,7 +2148,7 @@ SOFTWARE.
   // src/chatgpt/site.ts
   var TURN = '[data-turn-key], [data-testid^="conversation-turn-"], [data-turn-id]';
   var USER = '[data-user-message-bubble], [data-message-author-role="user"]';
-  var BODY = '[data-markdown-text-style="assistant-message"], [data-message-author-role="assistant"] .markdown, [data-message-author-role="assistant"]';
+  var BODY = '[data-chatgpt-assistant-response][data-final-response], [data-markdown-text-style="assistant-message"], [data-message-author-role="assistant"] .markdown, [data-message-author-role="assistant"]';
   var SEARCH_UNIT = "data-chatgpt-search-unit-key";
   var SEARCH_IDS = "data-chatgpt-search-message-ids";
   var CONVERSATION = "data-chatgpt-selection-conversation-id";
@@ -2155,7 +2224,10 @@ SOFTWARE.
   }
   var ChatGPTAdapter = class {
     current = conversationId();
-    oldKeys = /* @__PURE__ */ new Set();
+    owners = /* @__PURE__ */ new WeakMap();
+    knownIds = /* @__PURE__ */ new Set();
+    transitioning = false;
+    visit = 0;
     shellKeys = /* @__PURE__ */ new Set();
     root;
     mounted = /* @__PURE__ */ new Map();
@@ -2163,6 +2235,8 @@ SOFTWARE.
     bodyCache = /* @__PURE__ */ new WeakMap();
     menuOwner;
     observer;
+    structure;
+    scope;
     schedule;
     bodyDirty = /* @__PURE__ */ new WeakSet();
     readingObstruction;
@@ -2189,12 +2263,18 @@ SOFTWARE.
     get id() {
       return this.current;
     }
+    confirmIds(ids) {
+      for (const id of ids) this.knownIds.add(id);
+      while (this.knownIds.size > 12e3) this.knownIds.delete(this.knownIds.values().next().value);
+    }
     watch(route, changed) {
       let timer;
       const checkRoute = () => {
         const id = conversationId();
         if (id === this.current) return;
-        if (this.shellKeys.size) this.oldKeys = this.shellKeys;
+        this.visit++;
+        this.transitioning = true;
+        this.knownIds.clear();
         this.shellKeys = /* @__PURE__ */ new Set();
         this.current = id;
         this.root = void 0;
@@ -2222,13 +2302,31 @@ SOFTWARE.
       window.addEventListener("popstate", this.schedule);
       window.addEventListener("pageshow", this.schedule);
       this.observer = new MutationObserver((records) => {
+        let relevant = false;
         for (const mutation of records) {
           const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
           if (target?.closest("chatgpt-mobile-reader")) continue;
+          relevant = true;
           const body = target?.closest(`${USER},${BODY}`);
           if (body) this.bodyDirty.add(body);
         }
-        this.schedule?.();
+        if (relevant) this.schedule?.();
+      });
+      this.structure = new MutationObserver((records) => {
+        const changedRoot = records.some((record2) => {
+          const target = record2.target;
+          if (record2.type === "attributes" && target instanceof Element) {
+            return record2.attributeName === CONVERSATION || record2.attributeName === "data-conversation-id" || target.matches("main,.thread-scroll-container") || Boolean(target.querySelector("main,.thread-scroll-container"));
+          }
+          return [...record2.addedNodes, ...record2.removedNodes].some((node) => node instanceof Element && (node.matches("main,.thread-scroll-container") || node.querySelector("main,.thread-scroll-container")));
+        });
+        if (!this.scope?.isConnected || changedRoot) this.schedule?.();
+      });
+      this.structure.observe(document, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ["class", "style", "hidden", "aria-hidden", CONVERSATION, "data-conversation-id"]
       });
       this.observe();
     }
@@ -2237,12 +2335,24 @@ SOFTWARE.
       const main = this.root?.closest("main") ?? document.querySelector("main");
       const scope = main?.parentElement ?? document.body;
       if (!scope) return;
+      this.scope = scope;
       this.observer?.observe(scope, {
         subtree: true,
         childList: true,
         characterData: true,
         attributes: true,
-        attributeFilter: OBSERVED_ATTRIBUTES
+        attributeFilter: [
+          ...OBSERVED_ATTRIBUTES,
+          CONVERSATION,
+          "data-conversation-id",
+          "data-chatgpt-selection-message-id",
+          "data-chatgpt-search-unit-key",
+          "data-user-message-bubble",
+          "data-markdown-text-style",
+          "data-final-response",
+          "class",
+          "style"
+        ]
       });
     }
     currentRoot() {
@@ -2273,8 +2383,14 @@ SOFTWARE.
         if (!isVisible(shell) || shell.parentElement?.closest(TURN)) continue;
         const key = shell.dataset.turnKey || shell.dataset.turnId || shell.dataset.testid;
         if (!key) continue;
-        const conversation = shell.closest("[data-conversation-id]")?.getAttribute("data-conversation-id") ?? shell.querySelector(`[${CONVERSATION}]`)?.getAttribute(CONVERSATION);
-        if (conversation ? conversation !== this.current : this.oldKeys.has(key)) continue;
+        const conversation = shell.closest("[data-conversation-id]")?.getAttribute("data-conversation-id");
+        const labels = [...shell.querySelectorAll(`[${CONVERSATION}]`)].map((node) => node.getAttribute(CONVERSATION));
+        if (conversation && conversation !== this.current || labels.some((id) => id && id !== this.current)) continue;
+        const explicit = conversation === this.current || labels.includes(this.current);
+        const owner = this.owners.get(shell);
+        const identified = [...shell.querySelectorAll(`[${SEARCH_IDS}],[data-message-id],[data-chatgpt-selection-message-id]`)].some((node) => [node.getAttribute(SEARCH_IDS), node.getAttribute("data-message-id"), node.getAttribute("data-chatgpt-selection-message-id")].some((value) => value?.split(/\s+/).some((id) => this.knownIds.has(id))));
+        if (!explicit && !identified && (owner && owner !== this.current || this.transitioning && owner !== this.current)) continue;
+        this.owners.set(shell, this.current);
         const user = this.extract(shell, USER, "user", key);
         const answer = this.extract(shell, BODY, "assistant", key);
         if (!user && !answer) continue;
@@ -2301,7 +2417,7 @@ SOFTWARE.
         if (item) return item;
         await wait(110, signal);
       }
-      const entry = this.mounted.get(id);
+      const entry = this.entry(id);
       const opener = entry?.shell.querySelector(MORE);
       if (signal.aborted || !entry || entry.state !== "ready" || !opener || !isVisible(opener) || opener.matches(':disabled,[aria-disabled="true"]') || opener.getAttribute("aria-expanded") === "true") return;
       const oldMenus = new Set(document.querySelectorAll('[role="menu"]'));
@@ -2315,11 +2431,13 @@ SOFTWARE.
       if (opener.getAttribute("aria-expanded") === "true") opener.click();
     }
     extract(shell, selector, role, key) {
-      const body = [...shell.querySelectorAll(selector)].filter(isVisible).at(-1);
+      const final = role === "assistant" ? shell.querySelector("[data-chatgpt-assistant-response][data-final-response]") : void 0;
+      const body = final && isVisible(final) ? final : [...shell.querySelectorAll(selector)].filter(isVisible).at(-1);
       if (!body) return;
       const unit = body.closest(`[${SEARCH_UNIT}]`) ?? shell.querySelector(`[${SEARCH_UNIT}$=":${role}"]`);
       const identity = body.closest("[data-message-id]");
-      const nativeId = identity?.dataset.messageId ?? body.getAttribute("data-chatgpt-selection-message-id") ?? unit?.getAttribute(SEARCH_IDS)?.trim().split(/\s+/)[0];
+      const nativeId = identity?.dataset.messageId ?? body.getAttribute("data-chatgpt-selection-message-id") ?? body.querySelector("[data-chatgpt-selection-message-id]")?.dataset.chatgptSelectionMessageId ?? unit?.getAttribute(SEARCH_IDS)?.trim().split(/\s+/)[0];
+      const nativeIds = [...new Set([nativeId, ...unit?.getAttribute(SEARCH_IDS)?.trim().split(/\s+/) ?? []].filter((id) => Boolean(id)))];
       const cached = this.bodyCache.get(body);
       const text2 = cached !== void 0 && !this.bodyDirty.has(body) ? cached : excerpt(body);
       this.bodyCache.set(body, text2);
@@ -2329,6 +2447,7 @@ SOFTWARE.
       return {
         id: nativeId || `${key}:${role}`,
         nativeId: nativeId || void 0,
+        nativeIds,
         text: text2,
         state: role === "user" ? "ready" : readiness(shell, button2),
         body,
@@ -2336,12 +2455,15 @@ SOFTWARE.
         button: button2
       };
     }
-    compact({ id, nativeId, text: text2, state }) {
-      return { id, nativeId, text: text2, state };
+    compact({ id, nativeId, nativeIds, text: text2, state }) {
+      return { id, nativeId, nativeIds, text: text2, state };
     }
     body(id) {
-      const body = this.mounted.get(id)?.body;
+      const body = this.entry(id)?.body;
       return body?.isConnected && isVisible(body) ? body : void 0;
+    }
+    entry(id) {
+      return this.mounted.get(id) ?? [...this.mounted.values()].find((message) => message.nativeIds?.includes(id));
     }
     members() {
       return [...this.mounted.keys()];
@@ -2357,7 +2479,7 @@ SOFTWARE.
       return void 0;
     }
     readButton(id) {
-      const entry = this.mounted.get(id);
+      const entry = this.entry(id);
       if (!entry || !this.body(id) || entry.state !== "ready") return;
       const button2 = entry.button;
       if (button2?.isConnected && isVisible(button2) && !button2.matches(':disabled,[aria-disabled="true"]')) return button2;
@@ -2733,6 +2855,7 @@ ${text2}` : text2;
     playNear: "Read from near here",
     saveSelection: "Save selected text",
     branchCount: "Current branch · {count} turns",
+    directoryGap: "Unconnected history · order unconfirmed",
     partialCount: "Indexed {count} · Older messages may remain",
     noTurns: "There are no turns to index yet.",
     readAloud: "Read aloud",
@@ -2875,6 +2998,7 @@ ${text2}` : text2;
     playNear: "この付近から読み上げ",
     saveSelection: "選択した文章を保存",
     branchCount: "現在の分岐 · {count} 件",
+    directoryGap: "未接続の履歴 · 順序未確認",
     partialCount: "{count} 件を表示 · 過去のメッセージがある場合があります",
     noTurns: "表示できる会話はまだありません。",
     readAloud: "読み上げ",
@@ -3017,6 +3141,7 @@ ${text2}` : text2;
     playNear: "从此处附近朗读",
     saveSelection: "暂存选中文字",
     branchCount: "当前分支 · {count} 条问答",
+    directoryGap: "此处有未连接的历史，顺序待确认",
     partialCount: "已索引 {count} 条 · 可能还有历史消息",
     noTurns: "页面还没有可索引的问答。",
     readAloud: "朗读",
@@ -3159,6 +3284,7 @@ ${text2}` : text2;
     playNear: "從此處附近朗讀",
     saveSelection: "暫存選取文字",
     branchCount: "目前分支 · {count} 則問答",
+    directoryGap: "此處有尚未連接的歷史，順序待確認",
     partialCount: "已索引 {count} 則 · 可能還有歷史訊息",
     noTurns: "頁面還沒有可索引的問答。",
     readAloud: "朗讀",
@@ -3761,6 +3887,8 @@ textarea {
   .compact .entry { padding-inline: calc(4px * var(--density)); }
   .compact .title { padding-inline: calc(5px * var(--density)); }
 }
+
+.row-gap { padding: 8px 12px; opacity: .75; border-top: 1px dashed currentColor; }
 `;
 
   // src/ui/mobile.ts
@@ -4453,7 +4581,7 @@ textarea {
       text(scan, view.scanning ? this.t("stopLoading") : this.t("loadOlder"));
       if (view.rows !== this.rowSource) {
         this.rowSource = view.rows;
-        this.signature = JSON.stringify(view.rows.map((row) => [row.id, row.title, row.answer?.state]));
+        this.signature = JSON.stringify(view.rows.map((row) => [row.id, row.title, row.answer?.state, row.group]));
       }
       const key = this.signature;
       if (key !== this.rowKey) {
@@ -4466,7 +4594,15 @@ textarea {
           empty.textContent = this.t("noTurns");
           content.append(empty);
         }
+        let previousGroup;
         for (const row of view.rows) {
+          if (previousGroup !== void 0 && previousGroup !== row.group) {
+            const gap = document.createElement("p");
+            gap.className = "row-gap";
+            gap.textContent = this.t("directoryGap");
+            content.append(gap);
+          }
+          previousGroup = row.group;
           const article = document.createElement("div");
           article.className = "row";
           article.dataset.id = row.id;
@@ -4656,7 +4792,8 @@ textarea {
       isCurrent: (ticket) => this.queue.isCurrent(ticket),
       attach: (media) => this.engine.attach(media),
       rejected: (ticket, audio, error) => this.engine.rejected(ticket, audio, error),
-      history: (id, update) => this.nativeHistory(id, update)
+      history: (id, update) => this.nativeHistory(id, update),
+      historyToken: (id) => id === this.adapter.id && id === conversationId() ? `${this.adapter.visit}:${this.index.revision}` : void 0
     });
     sleep = new SleepTimer();
     sleepTick;
@@ -4669,6 +4806,7 @@ textarea {
         return this.sleep.allowsAutomatic;
       },
       follows: () => this.follow.enabled && this.canFollowOnPage,
+      canLocate: () => !document.hidden && !this.follow.suspended && this.canFollowOnPage && !this.movement && (window.getSelection()?.isCollapsed ?? true),
       changed: (value) => this.changed(value),
       debug: (event) => {
         if (this.settings.debug) console.debug("[ChatGPT Mobile Reader] " + event);
@@ -4773,6 +4911,7 @@ textarea {
     installInteractionListeners() {
       document.addEventListener("click", (event) => {
         if (!event.isTrusted || !this.adapter.id || this.ui?.owns(event)) return;
+        if (event.target instanceof Element && event.target.closest('button,[role="menuitem"]')) this.refresh();
         const action = this.adapter.clickedAction(event);
         if (action) {
           this.refresh();
@@ -4823,10 +4962,14 @@ textarea {
       document.addEventListener("visibilitychange", () => {
         this.observeSleep(this.engine.snapshot);
         this.render();
-        if (document.hidden) this.savePosition(this.snapshot, true);
-        else this.refresh();
+        if (document.hidden) {
+          this.savePosition(this.snapshot, true);
+          this.queue.cancelLocate();
+        } else this.refresh();
       });
       window.addEventListener("pagehide", () => {
+        this.capture.resetHistory();
+        this.pendingHistory.clear();
         this.cancelSleep();
         this.savePosition(this.snapshot, true);
         this.queue.reset();
@@ -4839,6 +4982,8 @@ textarea {
       matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => this.ui?.layout());
     }
     nativeHistory(id, update) {
+      if (id !== this.adapter.id) return;
+      this.adapter.confirmIds((update.kind === "branch" ? update.branch : update.page.messages).map((message) => message.id));
       const buffered = this.pendingHistory.get(id) ?? [];
       buffered.push(update);
       this.pendingHistory.delete(id);
@@ -4847,6 +4992,8 @@ textarea {
       if (id === this.adapter.id) this.refresh();
     }
     routeChanged() {
+      this.capture.resetHistory();
+      this.pendingHistory.clear();
       this.controlsRevealed = false;
       this.readingChrome?.update({}, false);
       this.savePosition(this.snapshot, true);
@@ -5055,6 +5202,7 @@ textarea {
       this.render();
     }
     beforeManualPlayback() {
+      this.follow.reset();
       this.observeSleep(this.engine.snapshot);
       if (!this.sleep.allowsAutomatic) this.cancelSleep();
     }

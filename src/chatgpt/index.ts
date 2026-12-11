@@ -3,6 +3,7 @@ import { keepObservedMessages, ObservedWindows, turnReplaced } from './windows.t
 export interface Message {
   id: string;
   nativeId?: string;
+  nativeIds?: string[];
   text: string;
   state: 'ready' | 'generating' | 'unavailable';
 }
@@ -289,19 +290,23 @@ export class ConversationIndex {
     }
 
     // A virtualizer may temporarily expose no turns between windows.
-    if (!visible.length) return;
-    if (newest && !busy) this.lastConfirmed = [...turns].reverse().find(turn => turn.answer)?.answer?.id;
+    if (!visible.length) {
+      this.rows = this.rows.map(row => ({ ...row, mounted: false }));
+      return;
+    }
     const source = ordered ? [...this.observed.values()].sort((first, second) => first.order! - second.order!)
-      : this.windows.current;
+      : this.windows.segments.flat();
 
-    if (this.graph && visible.some(message => message.nativeId && !this.graph?.positions.has(message.nativeId))) {
+    const positionIn = (path: NativePath, message: Message) =>
+      [message.nativeId ?? message.id, ...message.nativeIds ?? []].map(id => path.positions.get(id)).find(position => position !== undefined);
+    if (this.graph && visible.some(message => message.nativeId && positionIn(this.graph!, message) === undefined)) {
       this.graph = undefined;
     }
     const path = [this.graph, this.paged].find(candidate => {
       if (!candidate) return false;
       let previous = -1;
       return visible.every(message => {
-        const position = candidate.positions.get(message.nativeId ?? message.id);
+        const position = positionIn(candidate, message);
         if (position === undefined || position <= previous) return false;
         previous = position;
         return true;
@@ -309,22 +314,35 @@ export class ConversationIndex {
     });
 
     this.complete = Boolean(path?.complete && !busy);
+    this.lastConfirmed = !busy && path ? [...path.branch].reverse().find(message => message.role === 'assistant')?.id : undefined;
     // Keep DOM rows if the loaded pages cover less of the branch than the scroll scan.
     if (path && !busy && (path.complete || source.every(turn => [turn.user, turn.answer]
       .every(message => !message || path.positions.has(message.nativeId ?? message.id))))) {
-      const byId = new Map(visible.map(message => [message.id, message]));
+      const byId = new Map(visible.flatMap(message => [message.id, ...message.nativeIds ?? []].map(id => [id, message] as const)));
       const pathTurns = path.branch.map((message, order): Turn => ({
         key: message.id, order,
-        [message.role === 'user' ? 'user' : 'answer']: byId.get(message.id) ?? message,
+        [message.role === 'user' ? 'user' : 'answer']: { ...byId.get(message.id) ?? message, id: message.id, nativeId: message.id },
       }));
-      this.rows = addRows(pathTurns, ids, busy);
+      this.rows = addRows(pathTurns, new Set(byId.keys()), busy);
       return;
     }
-    this.rows = addRows(source, ids, busy);
+    if (ordered) this.rows = addRows(source, ids, busy);
+    else {
+      this.rows = [];
+      for (const [segment, window] of this.windows.segments.entries()) {
+        for (const row of addRows(window, ids, busy)) {
+          this.rows.push({ ...row, group: segment, number: this.rows.length + 1, rank: this.rows.length });
+        }
+      }
+    }
+  }
+
+  get evidenceKey(): string {
+    return JSON.stringify([this.complete, this.busy, this.rows.map(row => [row.id, row.group, row.mounted, row.answer?.state])]);
   }
 
   get(id: string): Row | undefined {
-    return this.rows.find(row => row.id === id || row.userId === id);
+    return this.rows.find(row => row.id === id || row.userId === id || row.answer?.nativeIds?.includes(id));
   }
 
   invalidated(id: string, since: number): boolean {
@@ -338,7 +356,7 @@ export class ConversationIndex {
       const candidate = this.rows[index];
       if (row.group !== candidate.group) return { kind: 'gap' };
       if (candidate.answer?.state === 'ready') return { kind: 'track', row: candidate };
-      if (candidate.answer?.state === 'generating' || (!candidate.answer && this.busy)) return { kind: 'generating' };
+      if (candidate.answer?.state === 'generating' || !candidate.answer) return { kind: 'generating' };
       // A visible answer with no supported native Read Aloud action deserves an explicit stop.
       if (candidate.answer?.state === 'unavailable') return { kind: 'gap' };
     }

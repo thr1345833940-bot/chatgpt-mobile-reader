@@ -14,6 +14,7 @@ export interface Ticket {
   conversation: string;
   id: string;
   nativeId?: string;
+  nativeIds?: string[];
 }
 
 export type Completion = 'pending' | 'complete' | 'unavailable' | 'truncated';
@@ -61,6 +62,7 @@ interface Hooks {
   attach(media: NativeMedia): boolean;
   rejected(ticket: Ticket, media: HTMLAudioElement, error: unknown): void;
   history(id: string, update: HistoryUpdate): void;
+  historyToken?(id: string): string | undefined;
 }
 
 function parseUrl(input: RequestInfo | URL): URL | undefined {
@@ -148,6 +150,8 @@ export class NativeAudioCapture {
   private retainedObjects = new WeakSet<object>();
   private resolving = new WeakMap<HTMLAudioElement, Promise<void>>();
   private historyJobs = new Map<string, AbortController>();
+  private historyRequests = new Map<string, number>();
+  private historySerial = 0;
   private nativePlay = HTMLMediaElement.prototype.play;
   private hooks: Hooks;
 
@@ -162,6 +166,8 @@ export class NativeAudioCapture {
       if (speechUrl(url)) {
         const ticket = capture.hooks.ticket(messageId(url));
         if (!ticket) return nativeFetch.call(this, input, init);
+        const conversation = url.searchParams.get('conversation_id');
+        if (conversation && conversation !== ticket.conversation) return nativeFetch.call(this, input, init);
         if (!capture.hooks.isCurrent(ticket)) {
           return Promise.reject(new DOMException('Read Aloud was replaced', 'AbortError'));
         }
@@ -176,7 +182,17 @@ export class NativeAudioCapture {
       const historyId = graph || paged;
       if (historyId) {
         const before = graph ? undefined : url.searchParams.get('before');
-        void response.then(value => capture.readHistory(historyId, value, before)).catch(() => {});
+        const token = capture.hooks.historyToken?.(historyId);
+        if (token !== undefined) {
+          const key = JSON.stringify([token, historyId, graph ? 'graph' : 'page', before]);
+          const serial = ++capture.historySerial;
+          capture.historyJobs.get(key)?.abort();
+          capture.historyRequests.delete(key);
+          capture.historyRequests.set(key, serial);
+          while (capture.historyRequests.size > 64) capture.historyRequests.delete(capture.historyRequests.keys().next().value!);
+          const current = () => capture.hooks.historyToken?.(historyId) === token && capture.historyRequests.get(key) === serial;
+          void response.then(value => capture.readHistory(historyId, value, before, key, current)).catch(() => {});
+        }
       }
       return response;
     };
@@ -440,9 +456,15 @@ export class NativeAudioCapture {
     return play;
   }
 
-  private async readHistory(id: string, response: Response, before?: string | null): Promise<void> {
-    if (!response.ok || !/json/i.test(response.headers.get('content-type') ?? '') || !response.body) return;
-    const key = JSON.stringify([id, before === undefined ? 'graph' : 'page', before]);
+  resetHistory(): void {
+    for (const controller of this.historyJobs.values()) controller.abort();
+    this.historyJobs.clear();
+    this.historyRequests.clear();
+  }
+
+  private async readHistory(id: string, response: Response, before: string | null | undefined,
+    key: string, current: () => boolean): Promise<void> {
+    if (!current() || !response.ok || !/json/i.test(response.headers.get('content-type') ?? '') || !response.body) return;
     this.historyJobs.get(key)?.abort();
     this.historyJobs.delete(key);
     const controller = new AbortController();
@@ -456,7 +478,7 @@ export class NativeAudioCapture {
     try {
       const blob = await readBody(response.clone(), HISTORY_LIMIT, controller.signal);
       const json: unknown = JSON.parse(await blob.text());
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !current()) return;
       if (before === undefined) {
         const branch = parseBranch(json);
         if (branch?.length) this.hooks.history(id, { kind: 'branch', branch });

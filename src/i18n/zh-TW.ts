@@ -41,6 +41,7 @@ export const traditional = {
   playNear: "從此處附近朗讀",
   saveSelection: "暫存選取文字",
   branchCount: "目前分支 · {count} 則問答",
+  directoryGap: "此處有尚未連接的歷史，順序待確認",
   partialCount: "已索引 {count} 則 · 可能還有歷史訊息",
   noTurns: "頁面還沒有可索引的問答。",
   readAloud: "朗讀",

@@ -336,3 +336,5 @@ textarea {
   .compact .entry { padding-inline: calc(4px * var(--density)); }
   .compact .title { padding-inline: calc(5px * var(--density)); }
 }
+
+.row-gap { padding: 8px 12px; opacity: .75; border-top: 1px dashed currentColor; }

@@ -7,7 +7,8 @@ export function turnReplaced(before: Turn, after: Turn): boolean {
   if (before.key !== after.key) return true;
   if (before.user && after.user && (before.user.id !== after.user.id || before.user.text !== after.user.text)) return true;
   if (!before.answer || !after.answer) return false;
-  if (before.answer.id !== after.answer.id) return true;
+  if (before.answer.id !== after.answer.id && !before.answer.nativeIds?.includes(after.answer.id)
+      && !after.answer.nativeIds?.includes(before.answer.id)) return true;
   return before.answer.state === 'ready' && after.answer.state === 'ready'
     && before.answer.text !== after.answer.text;
 }
@@ -38,6 +39,8 @@ function merge(previous: Turn[], next: Turn[], offset: number) {
 export class ObservedWindows {
   private windows: Turn[][] = [];
   current: Turn[] = [];
+
+  get segments(): readonly Turn[][] { return this.windows; }
 
   clear(): void {
     this.windows = [];

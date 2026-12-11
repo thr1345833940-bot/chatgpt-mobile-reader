@@ -41,6 +41,7 @@ export const english = {
   playNear: "Read from near here",
   saveSelection: "Save selected text",
   branchCount: "Current branch · {count} turns",
+  directoryGap: "Unconnected history · order unconfirmed",
   partialCount: "Indexed {count} · Older messages may remain",
   noTurns: "There are no turns to index yet.",
   readAloud: "Read aloud",

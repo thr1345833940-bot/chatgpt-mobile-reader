@@ -17,6 +17,7 @@ interface QueueOptions {
   continuous(): boolean;
   permitsNewPlayback(): boolean;
   follows(): boolean;
+  canLocate(): boolean;
   changed(value: Playback): void;
   debug(event: string): void;
 }
@@ -33,7 +34,7 @@ export class PlaybackQueue {
   private intent?: Intent;
   private waiting?: 'generating' | 'locate' | 'gap';
   private forward?: { controller: AbortController; manual: boolean };
-  private searched?: Ticket;
+  private searched?: { ticket: Ticket; evidence: string };
   private scheduled?: Ticket;
   private revision = 0;
   private lastPhase?: Playback['phase'];
@@ -51,7 +52,8 @@ export class PlaybackQueue {
 
   ticketFor(nativeId?: string): Ticket | undefined {
     if (!nativeId) return this.currentTicket;
-    if (this.currentTicket && (!this.currentTicket.nativeId || this.currentTicket.nativeId === nativeId)) return this.currentTicket;
+    if (this.currentTicket && (!this.currentTicket.nativeId || this.currentTicket.nativeId === nativeId
+        || this.currentTicket.nativeIds?.includes(nativeId))) return this.currentTicket;
     return this.recent.get(nativeId);
   }
 
@@ -90,7 +92,7 @@ export class PlaybackQueue {
     void this.start({ id, target, duration, retries: { resumed: false, rebuilt: false, loaded: false } }, true);
   }
 
-  private async start(intent: Intent, allowLocate: boolean): Promise<void> {
+  private async start(intent: Intent, allowLocate: boolean, preparedButton?: HTMLElement): Promise<void> {
     this.options.sync();
     this.reset();
     if (!this.options.permitsNewPlayback()) return;
@@ -119,7 +121,7 @@ export class PlaybackQueue {
       this.publish();
       return;
     }
-    let button = this.adapter.readButton(intent.id);
+    let button = preparedButton?.isConnected ? preparedButton : this.adapter.readButton(intent.id);
     if (!button) {
       this.notice = 'locating';
       this.publish();
@@ -151,17 +153,18 @@ export class PlaybackQueue {
     const conversation = this.adapter.id;
     if (!conversation) return;
     this.notice = undefined;
-    const ticket = { serial: ++this.serial, conversation, id, nativeId };
+    const nativeIds = this.index.get(id)?.answer?.nativeIds;
+    const ticket = { serial: ++this.serial, conversation, id, nativeId, nativeIds };
     this.currentTicket = ticket;
     this.revision = this.index.revision;
-    if (nativeId) this.recent.set(nativeId, ticket);
+    for (const key of nativeIds ?? (nativeId ? [nativeId] : [])) this.recent.set(key, ticket);
     while (this.recent.size > 12) this.recent.delete(this.recent.keys().next().value!);
     this.engine.begin(ticket, intent.target, intent.duration);
   }
 
   relative(id: string): { direction: number; ratio?: number } {
     const target = this.index.get(id);
-    const mounted = this.adapter.members().map(key => this.index.get(key)).filter((row): row is Row => Boolean(row));
+    const mounted = this.adapter.members().map(key => this.index.get(key)).filter((row): row is Row => Boolean(row && row.group === target?.group));
     if (!target || !mounted.length) return { direction: 0 };
     const earliest = Math.min(...mounted.map(row => row.rank));
     const latest = Math.max(...mounted.map(row => row.rank));
@@ -178,10 +181,14 @@ export class PlaybackQueue {
       return;
     }
     const ticket = this.currentTicket;
-    if (!ticket || !this.waiting || this.forward || this.engine.snapshot.phase !== 'ended') return;
+    if (!ticket || !this.waiting || this.forward || this.engine.snapshot.phase !== 'ended'
+        || !this.options.continuous() || !this.options.permitsNewPlayback()) return;
     const next = this.index.step(ticket.id, 1);
-    if ((next.kind === 'track' && (next.row.mounted || this.options.follows()))
-        || next.kind === 'end' || (this.waiting === 'generating' && next.kind !== 'generating')) this.scheduleAdvance(ticket);
+    const needsLocate = next.kind === 'gap' || next.kind === 'track' && !next.row.mounted;
+    const ready = next.kind === 'track' && next.row.mounted && this.adapter.readButton(next.row.id);
+    if (ready || next.kind === 'end'
+        || (needsLocate || next.kind === 'track') && this.options.canLocate() && this.searchChanged(ticket)
+        || (this.waiting === 'generating' && next.kind !== 'generating')) this.scheduleAdvance(ticket);
   }
 
   onModeChange(): void {
@@ -218,7 +225,10 @@ export class PlaybackQueue {
     if (this.lastPhase === value.phase) return;
     this.lastPhase = value.phase;
     this.options.debug(value.fault ? `${value.phase}/${value.fault}` : value.phase);
-    if (value.phase === 'ended') this.scheduleAdvance(value.ticket);
+    if (value.phase === 'ended') {
+      if (this.options.continuous()) this.waiting = 'gap';
+      this.scheduleAdvance(value.ticket);
+    }
     if (value.phase === 'error') {
       const ticket = value.ticket;
       queueMicrotask(() => this.recover(ticket));
@@ -262,16 +272,20 @@ export class PlaybackQueue {
     if (id !== this.intent?.id || (!manual && !this.options.permitsNewPlayback())) return;
     const step = this.index.step(id, direction);
     if (step.kind === 'track') {
-      if (manual || step.row.mounted || this.options.follows()) {
+      if (step.row.mounted && this.adapter.readButton(step.row.id) || manual && direction < 0) {
         this.open(step.row.id);
       } else {
         this.notice = 'next-locate'; this.waiting = 'locate'; this.publish();
+        const ticket = this.currentTicket;
+        if (ticket && allowSearch && (manual || this.options.canLocate()) && (manual || this.searchChanged(ticket))) {
+          void this.searchForward(ticket, manual, step.row.id);
+        }
       }
       return;
     }
     const ticket = this.currentTicket;
-    if (direction === 1 && ticket && allowSearch && (manual || this.searched !== ticket)
-        && (manual || this.options.follows()) && (step.kind === 'gap' || (step.kind === 'end' && !this.index.complete))) {
+    if (direction === 1 && ticket && allowSearch && (manual || this.searchChanged(ticket))
+        && (manual || this.options.canLocate()) && step.kind === 'gap') {
       void this.searchForward(ticket, manual);
       return;
     }
@@ -281,18 +295,33 @@ export class PlaybackQueue {
     this.publish();
   }
 
-  private async searchForward(ticket: Ticket, manual: boolean): Promise<void> {
+  private searchChanged(ticket: Ticket): boolean {
+    return this.searched?.ticket !== ticket || this.searched.evidence !== this.coverageKey;
+  }
+
+  private get coverageKey(): string {
+    const controls = this.adapter.members().filter(id => this.adapter.readButton(id));
+    return this.index.evidenceKey + JSON.stringify(controls);
+  }
+
+  private async searchForward(ticket: Ticket, manual: boolean, target?: string): Promise<void> {
     const controller = new AbortController();
     this.forward = { controller, manual };
-    this.searched = ticket;
+    this.searched = { ticket, evidence: this.coverageKey };
     this.waiting = 'gap';
     this.notice = 'next-scan';
     this.publish();
+    let button: HTMLElement | undefined;
     try {
-      await this.adapter.navigation.seekFollowing(ticket.id, controller.signal, () => {
-        if (!manual && !this.options.follows()) this.cancelLocate();
+      const sample = () => {
+        if (!manual && !this.options.canLocate()) this.cancelLocate();
         else this.options.sync();
-      }, () => {
+      };
+      if (target) {
+        const found = await this.adapter.navigation.locate(target, controller.signal, () => this.relative(target), sample);
+        if (found && !controller.signal.aborted) button = await this.adapter.resolveReadButton(target, controller.signal);
+      }
+      else await this.adapter.navigation.seekFollowing(ticket.id, controller.signal, sample, () => {
         const step = this.index.step(ticket.id, 1);
         return step.kind === 'track' || step.kind === 'generating';
       }, () => this.relative(ticket.id));
@@ -300,6 +329,13 @@ export class PlaybackQueue {
       if (this.forward?.controller === controller) this.forward = undefined;
     }
     if (controller.signal.aborted || !this.isCurrent(ticket) || (!manual && !this.options.continuous())) return;
+    // Remember the final coverage, so an idle refresh cannot start the same scan again.
+    // A new window, response state or history page can wake this waiting ticket later.
+    this.searched = { ticket, evidence: this.coverageKey };
+    if (target && button?.isConnected && this.index.get(target)?.answer?.state === 'ready') {
+      void this.start({ id: target, duration: 0, retries: { resumed: false, rebuilt: false, loaded: false } }, false, button);
+      return;
+    }
     this.advanceFromCurrent(1, manual, false);
   }
 

@@ -32,7 +32,7 @@ test('keeps unmounted turns in sequence, refuses to jump a gap, and invalidates 
   index.update([turn(16), turn(17)], false, true);
   assert.deepEqual(index.rows.map(row => row.id), ['answer-4', 'answer-5', 'answer-16', 'answer-17']);
   assert.deepEqual(index.step('answer-5', 1), { kind: 'gap' });
-  assert.deepEqual(index.step('answer-17', 1), { kind: 'end' });
+  assert.deepEqual(index.step('answer-17', 1), { kind: 'gap' });
   index.update([turn(5, '-edit'), turn(6, '-edit')], false, false);
   assert.deepEqual(index.rows.map(row => row.id), ['answer-4', 'answer-5-edit', 'answer-6-edit']);
   assert.equal(index.invalidated('answer-17', 0), true);
@@ -116,7 +116,9 @@ test('joins unnumbered windows only around shared turns and discards a replaced 
   const window = (...orders: number[]) => orders.map(order => ({ ...turn(order), order: undefined }));
   index.update(window(1, 2), false, false);
   index.update(window(5, 6), false, true);
-  assert.deepEqual(index.rows.map(row => row.id), ['answer-5', 'answer-6']);
+  assert.deepEqual(index.rows.map(row => row.id), ['answer-1', 'answer-2', 'answer-5', 'answer-6']);
+  assert.deepEqual(index.step('answer-2', 1), { kind: 'gap' });
+  assert.equal(index.rows[0].group === index.rows[2].group, false);
   index.update(window(2, 3, 4, 5), false, false);
   assert.deepEqual(index.rows.map(row => row.id), ['answer-1', 'answer-2', 'answer-3', 'answer-4', 'answer-5', 'answer-6']);
   index.update([window(3)[0], { ...turn(4, '-edit'), order: undefined }], false, false);
@@ -137,4 +139,15 @@ test('temporarily unmounted answer bodies do not clear observed history or hide 
     assert.equal(index.get('answer-3'), undefined);
     assert.equal(index.invalidated('answer-2', 0), true);
   }
+});
+
+test('late canonical identity preserves a matching answer alias and its queue position', () => {
+  const index = new ConversationIndex();
+  const original = turn(1);
+  original.answer = { ...original.answer!, id: 'candidate', nativeId: 'candidate', nativeIds: ['candidate', 'answer-1'] };
+  index.update([original, turn(2)], false, false);
+  index.update([{ ...turn(1), answer: { ...turn(1).answer!, nativeIds: ['candidate', 'answer-1'] } }], false, false);
+  assert.equal(index.invalidated('candidate', 0), false);
+  assert.equal(index.get('candidate')?.id, 'answer-1');
+  assert.equal(index.step('candidate', 1).kind, 'track');
 });

@@ -34,6 +34,7 @@ interface Session {
   requestedAt: number;
   progressedAt: number;
   playAttempt: number;
+  rateCorrections: number;
   target?: Target;
   originalMuted?: boolean;
   desiredSeek?: number;
@@ -79,7 +80,7 @@ export class AudioEngine {
     );
     return {
       ticket: session?.ticket, phase: this.phase, fault: this.fault, position: session?.position ?? 0,
-      duration, seekEnd: Number.isFinite(seekEnd) ? seekEnd : 0, rate: this.rate,
+      duration, seekEnd: Number.isFinite(seekEnd) ? seekEnd : 0, rate: audio?.playbackRate ?? this.rate,
       download: Boolean(session && this.blob(session)), checkingEnd: Boolean(session?.checkingEnd),
     };
   }
@@ -88,7 +89,7 @@ export class AudioEngine {
     this.clear();
     const timestamp = performance.now();
     const session: Session = {
-      ticket, abort: new AbortController(), ownsAudio: false, wanted: true, playAttempt: 0,
+      ticket, abort: new AbortController(), ownsAudio: false, wanted: true, playAttempt: 0, rateCorrections: 0,
       position: target && 'seconds' in target ? target.seconds : 0, expected, knownDuration: expected,
       target, requestedAt: timestamp, progressedAt: timestamp, building: false, awaitingCopy: false,
     };
@@ -233,6 +234,7 @@ export class AudioEngine {
   setRate(rate: number): void {
     if (!Number.isFinite(rate)) return;
     this.rate = Math.max(0.5, Math.min(3, rate));
+    if (this.session) this.session.rateCorrections = 0;
     if (this.session?.audio) this.tune(this.session.audio);
     this.update();
   }
@@ -283,9 +285,14 @@ export class AudioEngine {
     session.listeners = listener;
     const options = { signal: listener.signal };
     const active = () => this.session === session && session.audio === audio;
-    for (const event of ['timeupdate', 'durationchange', 'progress', 'loadedmetadata', 'canplay', 'seeked', 'playing']) {
+    for (const event of ['timeupdate', 'durationchange', 'progress', 'loadedmetadata', 'canplay', 'seeked', 'playing', 'ratechange']) {
       audio.addEventListener(event, () => {
         if (!active()) return;
+        if ((event === 'playing' || event === 'loadedmetadata' || event === 'ratechange')
+            && session.wanted && audio.playbackRate !== this.rate && session.rateCorrections < 3) {
+          session.rateCorrections++;
+          this.tune(audio);
+        }
         this.applyTarget(session);
         if (session.target && session.wanted) { this.update('buffering'); return; }
         this.measure(session);

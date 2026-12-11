@@ -41,6 +41,7 @@ export const japanese = {
   playNear: "この付近から読み上げ",
   saveSelection: "選択した文章を保存",
   branchCount: "現在の分岐 · {count} 件",
+  directoryGap: "未接続の履歴 · 順序未確認",
   partialCount: "{count} 件を表示 · 過去のメッセージがある場合があります",
   noTurns: "表示できる会話はまだありません。",
   readAloud: "読み上げ",

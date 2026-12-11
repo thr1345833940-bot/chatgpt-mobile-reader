@@ -73,6 +73,7 @@
   let generating = params.has('generating') ? count - 1 : -1;
   let variants = new Map();
   let blockCount = 0;
+  let releaseStart;
   const stats = { history: [], requests: [], plays: [], submitted: 0, overlap: 0 };
   const allAudio = new Set();
   draft.onsubmit = event => { event.preventDefault(); stats.submitted++; };
@@ -81,6 +82,7 @@
   function aid(chat, index) { return chat + '-a' + (index + 1) + (variants.get(index) || ''); }
   function title(chat, index) { return chat + ' 提问 ' + (index + 1) + ' 如何保持阅读连续性？'; }
   function waitToBegin(id) {
+    if (params.has('gated-start') && id.endsWith('-a1')) return new Promise(resolve => { releaseStart = resolve; });
     if (params.has('delay') && id.endsWith('-a1')) return new Promise(resolve => setTimeout(resolve, 700));
     else return Promise.resolve();
   }
@@ -308,6 +310,7 @@
 
   window.fixture = {
     stats,
+    releaseStart() { releaseStart?.(); releaseStart = undefined; },
     get active() { return active; },
     get scroller() { return scroller; },
     blockNext() { blockCount++; },

@@ -39,6 +39,7 @@ export const simplified = {
   playNear: "从此处附近朗读",
   saveSelection: "暂存选中文字",
   branchCount: "当前分支 · {count} 条问答",
+  directoryGap: "此处有未连接的历史，顺序待确认",
   partialCount: "已索引 {count} 条 · 可能还有历史消息",
   noTurns: "页面还没有可索引的问答。",
   readAloud: "朗读",

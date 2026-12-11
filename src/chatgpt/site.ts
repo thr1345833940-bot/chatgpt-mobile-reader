@@ -4,7 +4,7 @@ import { ConversationNavigation, POSITION_MARGIN, scrollPosition, scrollToLogica
 
 const TURN = '[data-turn-key], [data-testid^="conversation-turn-"], [data-turn-id]';
 const USER = '[data-user-message-bubble], [data-message-author-role="user"]';
-const BODY = '[data-markdown-text-style="assistant-message"], [data-message-author-role="assistant"] .markdown, [data-message-author-role="assistant"]';
+const BODY = '[data-chatgpt-assistant-response][data-final-response], [data-markdown-text-style="assistant-message"], [data-message-author-role="assistant"] .markdown, [data-message-author-role="assistant"]';
 const SEARCH_UNIT = 'data-chatgpt-search-unit-key';
 const SEARCH_IDS = 'data-chatgpt-search-message-ids';
 const CONVERSATION = 'data-chatgpt-selection-conversation-id';
@@ -84,7 +84,10 @@ function orderFor(shell: HTMLElement): number | undefined {
 
 export class ChatGPTAdapter {
   private current = conversationId();
-  private oldKeys = new Set<string>();
+  private owners = new WeakMap<HTMLElement, string>();
+  private knownIds = new Set<string>();
+  private transitioning = false;
+  visit = 0;
   private shellKeys = new Set<string>();
   private root?: HTMLElement;
   private mounted = new Map<string, MountedMessage>();
@@ -92,6 +95,8 @@ export class ChatGPTAdapter {
   private bodyCache = new WeakMap<HTMLElement, string>();
   private menuOwner?: string;
   private observer?: MutationObserver;
+  private structure?: MutationObserver;
+  private scope?: Element;
   private schedule?: () => void;
   private bodyDirty = new WeakSet<HTMLElement>();
   private readingObstruction: () => number;
@@ -121,12 +126,19 @@ export class ChatGPTAdapter {
 
   get id(): string | undefined { return this.current; }
 
+  confirmIds(ids: string[]): void {
+    for (const id of ids) this.knownIds.add(id);
+    while (this.knownIds.size > 12_000) this.knownIds.delete(this.knownIds.values().next().value!);
+  }
+
   watch(route: () => void, changed: () => void): void {
     let timer: number | undefined;
     const checkRoute = () => {
       const id = conversationId();
       if (id === this.current) return;
-      if (this.shellKeys.size) this.oldKeys = this.shellKeys;
+      this.visit++;
+      this.transitioning = true;
+      this.knownIds.clear();
       this.shellKeys = new Set();
       this.current = id;
       this.root = undefined;
@@ -154,14 +166,31 @@ export class ChatGPTAdapter {
     window.addEventListener('popstate', this.schedule);
     window.addEventListener('pageshow', this.schedule);
     this.observer = new MutationObserver(records => {
+      let relevant = false;
       for (const mutation of records) {
         const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
         if (target?.closest('chatgpt-mobile-reader')) continue;
+        relevant = true;
         const body = target?.closest<HTMLElement>(`${USER},${BODY}`);
         if (body) this.bodyDirty.add(body);
       }
-      this.schedule?.();
+      if (relevant) this.schedule?.();
     });
+    // The detailed observer cannot see its own ancestor being replaced during hydration.
+    this.structure = new MutationObserver(records => {
+      const changedRoot = records.some(record => {
+        const target = record.target;
+        if (record.type === 'attributes' && target instanceof Element) {
+          return record.attributeName === CONVERSATION || record.attributeName === 'data-conversation-id'
+            || target.matches('main,.thread-scroll-container') || Boolean(target.querySelector('main,.thread-scroll-container'));
+        }
+        return [...record.addedNodes, ...record.removedNodes].some(node => node instanceof Element
+          && (node.matches('main,.thread-scroll-container') || node.querySelector('main,.thread-scroll-container')));
+      });
+      if (!this.scope?.isConnected || changedRoot) this.schedule?.();
+    });
+    this.structure.observe(document, { subtree: true, childList: true, attributes: true,
+      attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', CONVERSATION, 'data-conversation-id'] });
     this.observe();
   }
 
@@ -170,9 +199,11 @@ export class ChatGPTAdapter {
     const main = this.root?.closest('main') ?? document.querySelector('main');
     const scope = main?.parentElement ?? document.body;
     if (!scope) return;
+    this.scope = scope;
     this.observer?.observe(scope, {
       subtree: true, childList: true, characterData: true, attributes: true,
-      attributeFilter: OBSERVED_ATTRIBUTES,
+      attributeFilter: [...OBSERVED_ATTRIBUTES, CONVERSATION, 'data-conversation-id', 'data-chatgpt-selection-message-id',
+        'data-chatgpt-search-unit-key', 'data-user-message-bubble', 'data-markdown-text-style', 'data-final-response', 'class', 'style'],
     });
   }
 
@@ -207,9 +238,16 @@ export class ChatGPTAdapter {
       if (!isVisible(shell) || shell.parentElement?.closest(TURN)) continue;
       const key = shell.dataset.turnKey || shell.dataset.turnId || shell.dataset.testid;
       if (!key) continue;
-      const conversation = shell.closest('[data-conversation-id]')?.getAttribute('data-conversation-id')
-        ?? shell.querySelector(`[${CONVERSATION}]`)?.getAttribute(CONVERSATION);
-      if (conversation ? conversation !== this.current : this.oldKeys.has(key)) continue;
+      const conversation = shell.closest('[data-conversation-id]')?.getAttribute('data-conversation-id');
+      const labels = [...shell.querySelectorAll(`[${CONVERSATION}]`)].map(node => node.getAttribute(CONVERSATION));
+      if ((conversation && conversation !== this.current) || labels.some(id => id && id !== this.current)) continue;
+      const explicit = conversation === this.current || labels.includes(this.current);
+      const owner = this.owners.get(shell);
+      const identified = [...shell.querySelectorAll(`[${SEARCH_IDS}],[data-message-id],[data-chatgpt-selection-message-id]`)]
+        .some(node => [node.getAttribute(SEARCH_IDS), node.getAttribute('data-message-id'), node.getAttribute('data-chatgpt-selection-message-id')]
+          .some(value => value?.split(/\s+/).some(id => this.knownIds.has(id))));
+      if (!explicit && !identified && (owner && owner !== this.current || this.transitioning && owner !== this.current)) continue;
+      this.owners.set(shell, this.current);
       const user = this.extract(shell, USER, 'user', key);
       const answer = this.extract(shell, BODY, 'assistant', key);
       if (!user && !answer) continue;
@@ -235,7 +273,7 @@ export class ChatGPTAdapter {
       if (item) return item;
       await wait(110, signal);
     }
-    const entry = this.mounted.get(id);
+    const entry = this.entry(id);
     const opener = entry?.shell.querySelector<HTMLElement>(MORE);
     if (signal.aborted || !entry || entry.state !== 'ready' || !opener || !isVisible(opener)
         || opener.matches(':disabled,[aria-disabled="true"]') || opener.getAttribute('aria-expanded') === 'true') return;
@@ -253,13 +291,16 @@ export class ChatGPTAdapter {
   }
 
   private extract(shell: HTMLElement, selector: string, role: 'user' | 'assistant', key: string): MountedMessage | undefined {
-    const body = [...shell.querySelectorAll<HTMLElement>(selector)].filter(isVisible).at(-1);
+    const final = role === 'assistant' ? shell.querySelector<HTMLElement>('[data-chatgpt-assistant-response][data-final-response]') : undefined;
+    const body = final && isVisible(final) ? final : [...shell.querySelectorAll<HTMLElement>(selector)].filter(isVisible).at(-1);
     if (!body) return;
     const unit = body.closest<HTMLElement>(`[${SEARCH_UNIT}]`) ?? shell.querySelector<HTMLElement>(`[${SEARCH_UNIT}$=":${role}"]`);
     const identity = body.closest<HTMLElement>('[data-message-id]');
     const nativeId = identity?.dataset.messageId
       ?? body.getAttribute('data-chatgpt-selection-message-id')
+      ?? body.querySelector<HTMLElement>('[data-chatgpt-selection-message-id]')?.dataset.chatgptSelectionMessageId
       ?? unit?.getAttribute(SEARCH_IDS)?.trim().split(/\s+/)[0];
+    const nativeIds = [...new Set([nativeId, ...unit?.getAttribute(SEARCH_IDS)?.trim().split(/\s+/) ?? []].filter((id): id is string => Boolean(id)))];
     const cached = this.bodyCache.get(body);
     const text = cached !== undefined && !this.bodyDirty.has(body) ? cached : excerpt(body);
     this.bodyCache.set(body, text);
@@ -267,17 +308,21 @@ export class ChatGPTAdapter {
     const actionRoot = unit?.querySelector(`${NATIVE_READ},${NATIVE_STOP}`) ? unit : shell;
     const button = role === 'assistant'
       ? [...actionRoot.querySelectorAll<HTMLElement>(NATIVE_READ)].find(isVisible) : undefined;
-    return { id: nativeId || `${key}:${role}`, nativeId: nativeId || undefined,
+    return { id: nativeId || `${key}:${role}`, nativeId: nativeId || undefined, nativeIds,
       text, state: role === 'user' ? 'ready' : readiness(shell, button), body, shell, button };
   }
 
-  private compact({ id, nativeId, text, state }: MountedMessage): Message {
-    return { id, nativeId, text, state };
+  private compact({ id, nativeId, nativeIds, text, state }: MountedMessage): Message {
+    return { id, nativeId, nativeIds, text, state };
   }
 
   body(id: string): HTMLElement | undefined {
-    const body = this.mounted.get(id)?.body;
+    const body = this.entry(id)?.body;
     return body?.isConnected && isVisible(body) ? body : undefined;
+  }
+
+  private entry(id: string): MountedMessage | undefined {
+    return this.mounted.get(id) ?? [...this.mounted.values()].find(message => message.nativeIds?.includes(id));
   }
 
   members(): string[] { return [...this.mounted.keys()]; }
@@ -292,7 +337,7 @@ export class ChatGPTAdapter {
   }
 
   readButton(id: string): HTMLElement | undefined {
-    const entry = this.mounted.get(id);
+    const entry = this.entry(id);
     if (!entry || !this.body(id) || entry.state !== 'ready') return;
     const button = entry.button;
     if (button?.isConnected && isVisible(button) && !button.matches(':disabled,[aria-disabled="true"]')) return button;

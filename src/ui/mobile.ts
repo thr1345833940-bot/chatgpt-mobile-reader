@@ -747,7 +747,7 @@ export class MobileUI {
     text(scan, view.scanning ? this.t('stopLoading') : this.t('loadOlder'));
     if (view.rows !== this.rowSource) {
       this.rowSource = view.rows;
-      this.signature = JSON.stringify(view.rows.map(row => [row.id, row.title, row.answer?.state]));
+      this.signature = JSON.stringify(view.rows.map(row => [row.id, row.title, row.answer?.state, row.group]));
     }
     const key = this.signature;
     if (key !== this.rowKey) {
@@ -760,7 +760,15 @@ export class MobileUI {
         empty.textContent = this.t('noTurns');
         content.append(empty);
       }
+      let previousGroup: number | undefined;
       for (const row of view.rows) {
+        if (previousGroup !== undefined && previousGroup !== row.group) {
+          const gap = document.createElement('p');
+          gap.className = 'row-gap';
+          gap.textContent = this.t('directoryGap');
+          content.append(gap);
+        }
+        previousGroup = row.group;
         const article = document.createElement('div');
         article.className = 'row';
         article.dataset.id = row.id;

@@ -6,6 +6,7 @@ interface Fixture {
   scroller: HTMLElement;
   stats: { history: (string | number | null)[]; requests: string[]; plays: string[]; submitted: number; overlap: number };
   blockNext(): void;
+  releaseStart(): void;
   finish(): void;
   generate(): void;
   navigate(id: string): void;
@@ -129,7 +130,7 @@ test('MediaSource playback recovers the same bytes after a destructive native pa
 });
 
 test('continuous mode advances only from native end and waits for a generating answer', async ({ page }) => {
-  await open(page, 'turns=3&seconds=12&generating=1');
+  await open(page, 'turns=3&seconds=12&generating=1&graph=1');
   await expand(page);
   await page.locator('.mode').click();
   await chapter(page, 1);
@@ -211,11 +212,12 @@ test('native scrolling fills a paged 50-turn directory and remains explicit abou
 test('native menu starts an answer and a delayed old track cannot return after a switch', async ({ page }) => {
   const received: string[] = [];
   page.on('request', request => { if (request.url().includes('/synthesize')) received.push(new URL(request.url()).searchParams.get('message_id') ?? ''); });
-  await open(page, 'turns=4&menu=1&delay=1');
+  await open(page, 'turns=4&menu=1&gated-start=1');
   await chapter(page, 1);
   await expect(page.locator('.title small')).toContainText('载入原生音频');
   await chapter(page, 2);
   await active(page, 'alpha-a2');
+  await page.evaluate(() => window.fixture.releaseStart());
   await expect.poll(() => page.evaluate(() => window.fixture.stats.requests)).toContain('alpha-a1');
   expect(received).toEqual(['alpha-a2']);
   expect(await page.evaluate(() => window.fixture.stats.overlap)).toBe(0);

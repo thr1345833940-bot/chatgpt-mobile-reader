@@ -2,7 +2,7 @@ import { NativeAudioCapture } from './audio/capture.ts';
 import { AudioEngine, type Playback, type Target } from './audio/engine.ts';
 import { isActivePlayback, SleepTimer, type SleepMode } from './audio/sleep.ts';
 import { PlaybackQueue } from './audio/queue.ts';
-import { ChatGPTAdapter } from './chatgpt/site.ts';
+import { ChatGPTAdapter, conversationId } from './chatgpt/site.ts';
 import { ReadingChrome } from './chatgpt/chrome.ts';
 import type { NavigationTarget } from './chatgpt/navigation.ts';
 import { ConversationIndex, type HistoryUpdate } from './chatgpt/index.ts';
@@ -51,6 +51,7 @@ class MobileReader {
     attach: media => this.engine.attach(media),
     rejected: (ticket, audio, error) => this.engine.rejected(ticket, audio, error),
     history: (id, update) => this.nativeHistory(id, update),
+    historyToken: id => id === this.adapter.id && id === conversationId() ? `${this.adapter.visit}:${this.index.revision}` : undefined,
   });
   private sleep = new SleepTimer();
   private sleepTick?: number;
@@ -63,6 +64,8 @@ class MobileReader {
       return this.sleep.allowsAutomatic;
     },
     follows: () => this.follow.enabled && this.canFollowOnPage,
+    canLocate: () => !document.hidden && !this.follow.suspended && this.canFollowOnPage
+      && !this.movement && (window.getSelection()?.isCollapsed ?? true),
     changed: value => this.changed(value),
     debug: event => { if (this.settings.debug) console.debug('[ChatGPT Mobile Reader] ' + event); },
   });
@@ -160,6 +163,7 @@ class MobileReader {
   private installInteractionListeners(): void {
     document.addEventListener('click', event => {
       if (!event.isTrusted || !this.adapter.id || this.ui?.owns(event)) return;
+      if (event.target instanceof Element && event.target.closest('button,[role="menuitem"]')) this.refresh();
       const action = this.adapter.clickedAction(event);
       if (action) {
         this.refresh();
@@ -213,10 +217,12 @@ class MobileReader {
     document.addEventListener('visibilitychange', () => {
       this.observeSleep(this.engine.snapshot);
       this.render();
-      if (document.hidden) this.savePosition(this.snapshot, true);
+      if (document.hidden) { this.savePosition(this.snapshot, true); this.queue.cancelLocate(); }
       else this.refresh();
     });
     window.addEventListener('pagehide', () => {
+      this.capture.resetHistory();
+      this.pendingHistory.clear();
       this.cancelSleep();
       this.savePosition(this.snapshot, true);
       this.queue.reset();
@@ -230,6 +236,8 @@ class MobileReader {
   }
 
   private nativeHistory(id: string, update: HistoryUpdate): void {
+    if (id !== this.adapter.id) return;
+    this.adapter.confirmIds((update.kind === 'branch' ? update.branch : update.page.messages).map(message => message.id));
     const buffered = this.pendingHistory.get(id) ?? [];
     buffered.push(update);
     this.pendingHistory.delete(id);
@@ -239,6 +247,8 @@ class MobileReader {
   }
 
   private routeChanged(): void {
+    this.capture.resetHistory();
+    this.pendingHistory.clear();
     this.controlsRevealed = false;
     this.readingChrome?.update({}, false);
     this.savePosition(this.snapshot, true);
@@ -436,6 +446,7 @@ class MobileReader {
   }
 
   private beforeManualPlayback(): void {
+    this.follow.reset();
     this.observeSleep(this.engine.snapshot);
     if (!this.sleep.allowsAutomatic) this.cancelSleep();
   }

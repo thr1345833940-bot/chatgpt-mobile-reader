@@ -1,12 +1,20 @@
 # 安装和使用
 
+## v0.7.0-beta.1 前台试用
+
+[安装前台试用脚本](https://raw.githubusercontent.com/thr1345833940-bot/chatgpt-mobile-reader/work/immersive-reading/dist/chatgpt-mobile-reader.user.js)，确认油猴中的版本为 0.7.0-beta.1，再刷新会话。
+
+浏览器保持前台亮屏，开启连续朗读，从历史中段选一条开始。关闭正文跟随后，换轨需要时仍会自动定位下一条。手动翻页、选区或输入会暂停自动移动；等待网页就绪后可继续，或使用提示中的点按入口。遇到浏览器拒播时点「继续」。
+
+首次试用先确认历史回答自然完播能接上紧邻回答，再检查切换会话的目录、上一问／开头、原生朗读倍速。后台及锁屏结果单独记录。
+
 ## Firefox Android 安装
 
 1. 在 Firefox 的扩展管理中安装 Tampermonkey。 [Firefox Android 的 Tampermonkey](https://addons.mozilla.org/zh-CN/android/addon/tampermonkey/)
 2. 把当前试用包里的安装脚本保存到手机。 [GitHub 预发行包](https://github.com/thr1345833940-bot/chatgpt-mobile-reader/releases)
 3. 在 Tampermonkey 控制台打开安装文件或选择「添加新脚本」。Firefox 若把文件显示为普通文本，在编辑器中粘贴整个文件，连同开头的 UserScript 元数据，然后保存。脚本名称应显示为 **ChatGPT Mobile Reader**。
 4. 如果已启用 ChatGPT Audio Controls & Read Aloud 或其他会接管原生朗读的脚本和扩展，在它们的控制面板暂时关闭音频接管。两套接管同时生效会竞争同一媒体。
-5. 在 Firefox 打开 `chatgpt.com` 并刷新现有对话页。已保存的普通对话和项目中的对话均按网页的对话 ID 识别。v0.6.1 的手机会话页默认显示正文和贴边悬浮球。
+5. 在 Firefox 打开 `chatgpt.com` 并刷新现有对话页。已保存的普通对话和项目中的对话均按网页的对话 ID 识别。v0.7.0-beta.1 的手机会话页默认显示正文和贴边悬浮球。
 
 升级时将新版完整脚本粘贴到原脚本条目中并保存，再刷新对话页。保留原有浏览器站点数据即可延续暂存和设置。
 
