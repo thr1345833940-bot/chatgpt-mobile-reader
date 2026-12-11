@@ -314,7 +314,7 @@ test('supports narrow and landscape layouts, dark mode, composer focus and brows
 });
 
 for (const stacked of [false, true]) {
-  test(`an upward swipe reveals the page controls in a ${stacked ? 'stacked' : 'positioned'} thread`, async ({ page }) => {
+  test(`a downward swipe reveals the page controls in a ${stacked ? 'stacked' : 'positioned'} thread`, async ({ page }) => {
     await load(page, stacked ? 'turns=9&reverse=1&stacked=1' : 'turns=9', 'alpha');
     const header = page.locator('main header');
     const editor = page.locator('#prompt-textarea');
@@ -329,11 +329,11 @@ for (const stacked of [false, true]) {
     await page.evaluate(() => window.fixture.scroll(0.5));
     const anchor = page.locator('[data-chatgpt-search-message-ids="alpha-a5"]');
     const anchorTop = (await anchor.boundingBox())!.y;
-    await swipeBody(page, -8);
-    await swipeBody(page, -10, 60);
-    await swipeBody(page, -50, 0, true);
+    await swipeBody(page, 8);
+    await swipeBody(page, 10, 60);
+    await swipeBody(page, 50, 0, true);
     await expect(header).toBeHidden();
-    await swipeBody(page, -28);
+    await swipeBody(page, 28);
     await expect(header).toBeVisible();
     await expect(footer).toBeVisible();
     await expect(page.locator('.bar')).toBeVisible();
@@ -343,10 +343,10 @@ for (const stacked of [false, true]) {
     await editor.fill('保留这个草稿');
     await expect(editor).toBeFocused();
     await expect(page.locator('.bar')).toBeHidden();
-    await swipeBody(page, 28);
+    await swipeBody(page, -28);
     await expect(editor).toBeVisible();
     await editor.blur();
-    await swipeBody(page, 28);
+    await swipeBody(page, -28);
     await expect(header).toBeHidden();
     await expect(footer).toBeHidden();
     await expect(page.locator('.ball')).toBeVisible();
@@ -372,12 +372,12 @@ test('immersive reading hides the current ProseMirror composer overlay, includin
   await expect(header).toBeHidden();
   await expect(overlay).toBeHidden();
   await expect(page.locator('.ball')).toBeVisible();
-  await swipeBody(page, -28);
+  await swipeBody(page, 28);
   await expect(header).toBeVisible();
   await expect(overlay).toBeVisible();
   await editor.fill('保留草稿');
   await editor.blur();
-  await swipeBody(page, 28);
+  await swipeBody(page, -28);
   await expect(header).toBeHidden();
   await expect(overlay).toBeHidden();
   await page.locator('.ball').tap();
@@ -393,7 +393,7 @@ test('immersive reading preserves continuous playback and can be turned off', as
   await page.locator('.mode').click();
   await chapter(page, 2);
   await active(page, 'alpha-a2');
-  await swipeBody(page, 28);
+  await swipeBody(page, -28);
   await expect(page.locator('main header')).toBeHidden();
   await expect(page.locator('.ball')).toHaveAttribute('data-state', 'active');
   await page.evaluate(() => window.fixture.finish());
@@ -409,7 +409,7 @@ test('immersive reading preserves continuous playback and can be turned off', as
   await page.reload();
   await expect(page.locator('main header')).toBeVisible();
   await expect(page.locator('.bar')).toBeVisible();
-  await swipeBody(page, 28);
+  await swipeBody(page, -28);
   await expect(page.locator('main header')).toBeVisible();
 });
 

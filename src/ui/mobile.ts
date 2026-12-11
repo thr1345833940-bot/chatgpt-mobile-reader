@@ -25,6 +25,7 @@ interface Actions {
   language(preference: LanguagePreference): void;
   fontScale(scale: Settings['fontScale']): void;
   immersive(on: boolean): void;
+  fullscreen(): void;
   playerMode(mode: Settings['playerMode']): void;
   moveBall(position: BallPosition): void;
   startSleep(minutes: number, mode: SleepMode): void;
@@ -322,7 +323,7 @@ export class MobileUI {
       button('', this.actions.mark, 'mark'),
       button('', this.actions.download, 'download'),
       button(this.t('retry'), this.actions.retry, 'retry'),
-      reading, debug,
+      reading, button(this.t('enterFullscreen'), this.actions.fullscreen, 'fullscreen'), debug,
     );
 
     this.expanded.append(this.makeSleepControls());
@@ -642,6 +643,7 @@ export class MobileUI {
     this.read<HTMLSelectElement>('.follow').value = view.settings.follow;
     this.read<HTMLSelectElement>('.language').value = view.settings.language;
     this.read<HTMLInputElement>('.immersive').checked = view.settings.immersive;
+    text(this.read('.fullscreen'), this.t(document.fullscreenElement ? 'exitFullscreen' : 'enterFullscreen'));
     this.read<HTMLInputElement>('.debug').checked = view.settings.debug;
     const mode = this.read('.mode');
     mode.setAttribute('aria-pressed', String(view.settings.continuous));

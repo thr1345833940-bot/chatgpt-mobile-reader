@@ -1,6 +1,6 @@
 # ChatGPT Mobile Reader
 
-[v0.7.0-beta.1 前台试用](docs/release-v0.7.0-beta.1.md) · [安装试用脚本](https://raw.githubusercontent.com/thr1345833940-bot/chatgpt-mobile-reader/work/immersive-reading/dist/chatgpt-mobile-reader.user.js)
+[v0.7.0-beta.2 前台试用](docs/release-v0.7.0-beta.2.md) · [安装试用脚本](https://raw.githubusercontent.com/thr1345833940-bot/chatgpt-mobile-reader/work/immersive-reading/dist/chatgpt-mobile-reader.user.js)
 
 [English](README.en.md) · [安装 v0.5.0](https://github.com/thr1345833940-bot/chatgpt-mobile-reader/releases/download/v0.5.0/chatgpt-mobile-reader.user.js) · [版本记录](CHANGELOG.md)
 

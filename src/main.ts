@@ -88,6 +88,8 @@ class MobileReader {
   private saveKey?: string;
   private mediaControls = false;
   private mediaPhase?: Playback['phase'];
+  private fullscreenRequest = 0;
+  private ownsFullscreen = false;
 
   constructor() {
     this.capture.install();
@@ -117,6 +119,16 @@ class MobileReader {
       immersive: immersive => {
         this.updateSettings({ immersive });
         this.showPageControls(!immersive);
+        void this.setFullscreen(immersive);
+      },
+      fullscreen: () => {
+        if (document.fullscreenElement) {
+          void this.setFullscreen(false, true);
+        } else {
+          this.updateSettings({ immersive: true });
+          this.showPageControls(false);
+          void this.setFullscreen(true);
+        }
       },
       playerMode: playerMode => {
         if (playerMode === 'bar') this.showPageControls(true);
@@ -203,7 +215,7 @@ class MobileReader {
       if (start.controls && Math.abs(y) >= CONTROLS_SWIPE_DISTANCE && Math.abs(y) > Math.abs(x) * 1.4
           && !this.ui?.hasPanel && !this.ui?.isComposing && (window.getSelection()?.isCollapsed ?? true)) {
         start = undefined;
-        this.showPageControls(y < 0);
+        this.showPageControls(y > 0);
       }
     }, { passive: true });
     const endTouch = () => { start = undefined; };
@@ -219,6 +231,10 @@ class MobileReader {
       this.render();
       if (document.hidden) { this.savePosition(this.snapshot, true); this.queue.cancelLocate(); }
       else this.refresh();
+    });
+    document.addEventListener('fullscreenchange', () => {
+      if (!document.fullscreenElement) this.ownsFullscreen = false;
+      this.refresh();
     });
     window.addEventListener('pagehide', () => {
       this.capture.resetHistory();
@@ -247,6 +263,7 @@ class MobileReader {
   }
 
   private routeChanged(): void {
+    if (!this.adapter.id) void this.setFullscreen(false);
     this.capture.resetHistory();
     this.pendingHistory.clear();
     this.controlsRevealed = false;
@@ -287,6 +304,33 @@ class MobileReader {
     this.controlsRevealed = show;
     this.layoutPageControls();
     this.render();
+  }
+
+  private async setFullscreen(enter: boolean, explicitExit = false): Promise<void> {
+    const request = ++this.fullscreenRequest;
+    const root = document.documentElement;
+    try {
+      if (!enter) {
+        if (document.fullscreenElement && (explicitExit || this.ownsFullscreen && document.fullscreenElement === root)) await document.exitFullscreen();
+        return;
+      }
+      if (document.fullscreenElement) return;
+      if (!document.fullscreenEnabled || !root.requestFullscreen) {
+        this.ui?.message(this.t('fullscreenUnavailable'));
+        return;
+      }
+      // Keep this call in the checkbox/button's user activation, before any await.
+      await root.requestFullscreen({ navigationUI: 'hide' });
+      if (request !== this.fullscreenRequest || !this.settings.immersive || !this.adapter.id) {
+        if (document.fullscreenElement === root) await document.exitFullscreen();
+        return;
+      }
+      this.ownsFullscreen = true;
+    } catch {
+      if (request === this.fullscreenRequest) this.ui?.message(this.t('fullscreenUnavailable'));
+    } finally {
+      this.refresh();
+    }
   }
 
   private layoutPageControls(): void {

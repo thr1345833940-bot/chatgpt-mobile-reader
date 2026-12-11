@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Mobile Reader
 // @namespace    chatgpt-mobile-reader
-// @version      0.7.0-beta.1
+// @version      0.7.0-beta.2
 // @description  A mobile-first reader for ChatGPT with native audio, continuous playback, conversation navigation, and a reading inbox.
 // @description:zh-CN ChatGPT 原生朗读、连续播放、对话目录和阅读暂存
 // @description:zh-TW ChatGPT 原生朗讀、連續播放、對話目錄和閱讀暫存
@@ -2092,16 +2092,25 @@ SOFTWARE.
   // src/chatgpt/chrome.ts
   var HIDDEN_CONTROL = "data-cmr-hidden-control";
   var READING_SCROLL = "data-cmr-reading-scroll";
+  var READING_SURFACE = "data-cmr-reading-surface";
   var READER_HIDDEN = `[${HIDDEN_CONTROL}]`;
   var ReadingChrome = class {
     page = {};
     hidden;
+    surfaces = /* @__PURE__ */ new Set();
+    fades = /* @__PURE__ */ new Set();
     constructor() {
       const style = document.createElement("style");
       style.textContent = `
       ${READER_HIDDEN} { display: none !important; }
       [${READING_SCROLL}] { scroll-padding-block: 0 !important; }
       [${READING_SCROLL}="positioned"] { inset-block: 0 !important; }
+      [${READING_SURFACE}], [${READING_SURFACE}]::before, [${READING_SURFACE}]::after,
+      [${READING_SCROLL}] [data-rail-chat-transcript] {
+        mask-image: none !important;
+        -webkit-mask-image: none !important;
+      }
+      [${READING_SURFACE}]::before, [${READING_SURFACE}]::after { background-image: none !important; }
     `;
       document.head.append(style);
     }
@@ -2114,6 +2123,7 @@ SOFTWARE.
       const { header, composer, scroller } = page2;
       const previous = this.hidden;
       const next = hide && header && composer && scroller ? { header, composer, scroller } : void 0;
+      this.updateFades(next?.scroller);
       if (next?.header === previous?.header && next?.composer === previous?.composer && next?.scroller === previous?.scroller) {
         return Boolean(next);
       }
@@ -2142,6 +2152,33 @@ SOFTWARE.
         }
       }
       return Boolean(next);
+    }
+    updateFades(scroller) {
+      const surfaces = /* @__PURE__ */ new Set();
+      const fades = /* @__PURE__ */ new Set();
+      const box = scroller?.getBoundingClientRect();
+      let node = scroller;
+      for (let depth = 0; node && box && depth < 4; depth++, node = node.parentElement ?? void 0) {
+        if (node === document.body || node === document.documentElement || node.getBoundingClientRect().width > box.width + 24) break;
+        surfaces.add(node);
+        for (const child of node.children) {
+          if (!(child instanceof HTMLElement) || child.contains(scroller) || child.textContent?.trim() || child.querySelector("button,a,input,textarea,[contenteditable]")) continue;
+          const style = getComputedStyle(child);
+          if (!/gradient/.test(style.backgroundImage) || !/^(absolute|fixed)$/.test(style.position) || style.pointerEvents !== "none") continue;
+          if (this.fades.has(child)) {
+            fades.add(child);
+            continue;
+          }
+          const rect = child.getBoundingClientRect();
+          if (rect.width >= box.width * 0.75 && rect.height > 0 && rect.height <= 180 && Math.abs(rect.top - box.top) <= 96) fades.add(child);
+        }
+      }
+      for (const old of this.surfaces) if (!surfaces.has(old)) old.removeAttribute(READING_SURFACE);
+      for (const next of surfaces) if (!this.surfaces.has(next)) next.setAttribute(READING_SURFACE, "");
+      for (const old of this.fades) if (!fades.has(old)) old.removeAttribute(HIDDEN_CONTROL);
+      for (const next of fades) if (!this.fades.has(next)) next.setAttribute(HIDDEN_CONTROL, "");
+      this.surfaces = surfaces;
+      this.fades = fades;
     }
   };
 
@@ -2840,6 +2877,9 @@ ${text2}` : text2;
     single: "Single response",
     continuous: "Continuous",
     debug: "Debug",
+    enterFullscreen: "Fullscreen reading",
+    exitFullscreen: "Exit fullscreen",
+    fullscreenUnavailable: "Fullscreen was unavailable. Page immersion is active. Tap Fullscreen reading to try again.",
     immersive: "Immersive reading",
     returnAudio: "Back to audio",
     resumeFollow: "Back to audio · Resume follow",
@@ -2983,6 +3023,9 @@ ${text2}` : text2;
     single: "単独再生",
     continuous: "連続再生",
     debug: "デバッグ",
+    enterFullscreen: "全画面で読む",
+    exitFullscreen: "全画面を終了",
+    fullscreenUnavailable: "全画面に切り替えられませんでした。ページの没入表示は有効です。「全画面で読む」で再試行できます。",
     immersive: "集中読書",
     returnAudio: "再生位置へ",
     resumeFollow: "再生位置へ戻り追従を再開",
@@ -3126,6 +3169,9 @@ ${text2}` : text2;
     single: "单条朗读",
     continuous: "连续朗读",
     debug: "调试",
+    enterFullscreen: "全屏阅读",
+    exitFullscreen: "退出全屏",
+    fullscreenUnavailable: "浏览器未允许全屏，页面沉浸已开启。可再次点「全屏阅读」。",
     immersive: "沉浸阅读",
     returnAudio: "回到朗读",
     resumeFollow: "回到朗读 · 恢复跟随",
@@ -3269,6 +3315,9 @@ ${text2}` : text2;
     single: "單則朗讀",
     continuous: "連續朗讀",
     debug: "偵錯",
+    enterFullscreen: "全螢幕閱讀",
+    exitFullscreen: "退出全螢幕",
+    fullscreenUnavailable: "瀏覽器未允許全螢幕，頁面沉浸已開啟。可再次點「全螢幕閱讀」。",
     immersive: "沉浸閱讀",
     returnAudio: "回到朗讀",
     resumeFollow: "回到朗讀 · 恢復跟隨",
@@ -4152,6 +4201,7 @@ textarea {
         button("", this.actions.download, "download"),
         button(this.t("retry"), this.actions.retry, "retry"),
         reading,
+        button(this.t("enterFullscreen"), this.actions.fullscreen, "fullscreen"),
         debug
       );
       this.expanded.append(this.makeSleepControls());
@@ -4479,6 +4529,7 @@ textarea {
       this.read(".follow").value = view.settings.follow;
       this.read(".language").value = view.settings.language;
       this.read(".immersive").checked = view.settings.immersive;
+      text(this.read(".fullscreen"), this.t(document.fullscreenElement ? "exitFullscreen" : "enterFullscreen"));
       this.read(".debug").checked = view.settings.debug;
       const mode = this.read(".mode");
       mode.setAttribute("aria-pressed", String(view.settings.continuous));
@@ -4831,6 +4882,8 @@ textarea {
     saveKey;
     mediaControls = false;
     mediaPhase;
+    fullscreenRequest = 0;
+    ownsFullscreen = false;
     constructor() {
       this.capture.install();
       if (document.body) this.mount();
@@ -4861,6 +4914,16 @@ textarea {
         immersive: (immersive) => {
           this.updateSettings({ immersive });
           this.showPageControls(!immersive);
+          void this.setFullscreen(immersive);
+        },
+        fullscreen: () => {
+          if (document.fullscreenElement) {
+            void this.setFullscreen(false, true);
+          } else {
+            this.updateSettings({ immersive: true });
+            this.showPageControls(false);
+            void this.setFullscreen(true);
+          }
         },
         playerMode: (playerMode) => {
           if (playerMode === "bar") this.showPageControls(true);
@@ -4947,7 +5010,7 @@ textarea {
         }
         if (start.controls && Math.abs(y) >= CONTROLS_SWIPE_DISTANCE && Math.abs(y) > Math.abs(x) * 1.4 && !this.ui?.hasPanel && !this.ui?.isComposing && (window.getSelection()?.isCollapsed ?? true)) {
           start = void 0;
-          this.showPageControls(y < 0);
+          this.showPageControls(y > 0);
         }
       }, { passive: true });
       const endTouch = () => {
@@ -4966,6 +5029,10 @@ textarea {
           this.savePosition(this.snapshot, true);
           this.queue.cancelLocate();
         } else this.refresh();
+      });
+      document.addEventListener("fullscreenchange", () => {
+        if (!document.fullscreenElement) this.ownsFullscreen = false;
+        this.refresh();
       });
       window.addEventListener("pagehide", () => {
         this.capture.resetHistory();
@@ -4992,6 +5059,7 @@ textarea {
       if (id === this.adapter.id) this.refresh();
     }
     routeChanged() {
+      if (!this.adapter.id) void this.setFullscreen(false);
       this.capture.resetHistory();
       this.pendingHistory.clear();
       this.controlsRevealed = false;
@@ -5032,6 +5100,31 @@ textarea {
       this.controlsRevealed = show;
       this.layoutPageControls();
       this.render();
+    }
+    async setFullscreen(enter, explicitExit = false) {
+      const request = ++this.fullscreenRequest;
+      const root = document.documentElement;
+      try {
+        if (!enter) {
+          if (document.fullscreenElement && (explicitExit || this.ownsFullscreen && document.fullscreenElement === root)) await document.exitFullscreen();
+          return;
+        }
+        if (document.fullscreenElement) return;
+        if (!document.fullscreenEnabled || !root.requestFullscreen) {
+          this.ui?.message(this.t("fullscreenUnavailable"));
+          return;
+        }
+        await root.requestFullscreen({ navigationUI: "hide" });
+        if (request !== this.fullscreenRequest || !this.settings.immersive || !this.adapter.id) {
+          if (document.fullscreenElement === root) await document.exitFullscreen();
+          return;
+        }
+        this.ownsFullscreen = true;
+      } catch {
+        if (request === this.fullscreenRequest) this.ui?.message(this.t("fullscreenUnavailable"));
+      } finally {
+        this.refresh();
+      }
     }
     layoutPageControls() {
       const page2 = this.adapter.pageChrome();

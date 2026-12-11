@@ -1,6 +1,6 @@
 # ChatGPT Mobile Reader
 
-[v0.7.0-beta.1 foreground preview](docs/release-v0.7.0-beta.1.md) · [Install preview](https://raw.githubusercontent.com/thr1345833940-bot/chatgpt-mobile-reader/work/immersive-reading/dist/chatgpt-mobile-reader.user.js)
+[v0.7.0-beta.2 foreground preview](docs/release-v0.7.0-beta.2.md) · [Install preview](https://raw.githubusercontent.com/thr1345833940-bot/chatgpt-mobile-reader/work/immersive-reading/dist/chatgpt-mobile-reader.user.js)
 
 [简体中文](README.md) · [Install v0.5.0](https://github.com/thr1345833940-bot/chatgpt-mobile-reader/releases/download/v0.5.0/chatgpt-mobile-reader.user.js) · [Release notes](https://github.com/thr1345833940-bot/chatgpt-mobile-reader/releases/tag/v0.5.0)
 
